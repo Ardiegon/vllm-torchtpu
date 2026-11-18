@@ -97,6 +97,16 @@ class TpuMoEActivationMixin:
     # activation at weight load.
     _tpu_topk_weights_float32: bool = False
 
+    @property
+    def tpu_activation(self) -> str | None:
+        """The Pallas GMM kernel activation string resolved at weight load."""
+        return self._tpu_activation_str
+
+    def resolve_tpu_activation(self, layer) -> str:
+        """Encode this layer's activation for the kernel."""
+        parity = get_moe_reference_parity(get_current_vllm_config_or_none())
+        return resolve_silu_bf16(self._resolve_tpu_activation(layer), parity.silu_bf16)
+
     def _resolve_tpu_activation(self, layer) -> str:
         """Encode this layer's activation for the kernel.
 
