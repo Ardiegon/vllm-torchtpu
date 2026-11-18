@@ -24,6 +24,7 @@ from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    FUSED_DECODE_MOE_MAX_TOKENS,
     fused_moe_func,
     quantize_to_native_fp4_kmajor,
     requant_unpack_kmajor,
@@ -41,7 +42,7 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool], Callable
+    tuple[int, str, bool, Any, bool, bool, bool, bool, int], Callable
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -213,6 +214,7 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -239,6 +241,7 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        fused_decode_max_tokens=fused_decode_max_tokens,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -265,6 +268,7 @@ def _get_fused_moe_custom_op(
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
     # takes ``row_info`` (the BF16 row-count filter) is a separate op.
@@ -277,6 +281,7 @@ def _get_fused_moe_custom_op(
         topk_weights_float32,
         has_row_info,
         return_rows,
+        fused_decode_max_tokens,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -288,6 +293,7 @@ def _get_fused_moe_custom_op(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
+            fused_decode_max_tokens=fused_decode_max_tokens,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -303,6 +309,7 @@ def prebuild_fused_moe_kernel(
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
     return_rows: bool = False,
+    fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -320,6 +327,7 @@ def prebuild_fused_moe_kernel(
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        fused_decode_max_tokens=fused_decode_max_tokens,
     )
 
 
@@ -341,6 +349,7 @@ def fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -373,6 +382,7 @@ def fused_moe_gmm(
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        fused_decode_max_tokens=fused_decode_max_tokens,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
