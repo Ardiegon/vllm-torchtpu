@@ -25,6 +25,9 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
 from vllm_torchtpu.kernels.megablox.gmm_v6e_planar_t_b11 import (
+    FUSED_DECODE_MOE_MAX_TOKENS,
+    can_use_fused_decode_moe_v6e_planar_t_b11,
+    fused_decode_moe_v6e_planar_t_b11,
     is_planar_t_b11_layout,
     moe_gmm_v6e_planar_t_b11,
 )
@@ -763,6 +766,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "fused_decode_max_tokens",
     ),
 )
 def fused_moe_func(
@@ -786,6 +790,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -809,6 +814,10 @@ def fused_moe_func(
     With ``return_rows``, the result is the unweighted expert rows
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
+
+    `fused_decode_max_tokens` is the largest batch the fused small-batch MXFP4
+    kernel serves (planar_t weights only); larger batches take the routed GMM
+    path.
     """
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
@@ -850,6 +859,38 @@ def fused_moe_func(
         valid = (local_ids >= 0) & (local_ids < w1.shape[0])
         topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
         topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
+
+    if (
+        row_info is None
+        and not return_rows
+        and can_use_fused_decode_moe_v6e_planar_t_b11(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            rhs_quant_dtype=rhs_quant_dtype,
+            max_tokens=fused_decode_max_tokens,
+        )
+    ):
+        assert w1_scale is not None and w2_scale is not None
+        logger.info_once(
+            "Selected fused single-kernel decode MoE (planar_t_b11): tokens=%d",
+            num_tokens,
+        )
+        return fused_decode_moe_v6e_planar_t_b11(
+            hidden_states,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            activation=activation,
+            preferred_element_type=hidden_states.dtype,
+        )
 
     # Decode services also compile large prefill buckets. Apply the token
     # threshold before kernel admission so those buckets retain routed GMM.

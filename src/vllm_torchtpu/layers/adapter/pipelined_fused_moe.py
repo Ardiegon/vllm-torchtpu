@@ -32,6 +32,7 @@ from vllm_torchtpu.distributed.hier_reduce_scatter import moe_combine_reduce_sca
 from vllm_torchtpu.distributed.pcp import get_pcp_group
 from vllm_torchtpu.distributed.tpu_communicator import moe_collective_group
 from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
+from vllm_torchtpu.layers.core.fused_moe_gmm import FUSED_DECODE_MOE_MAX_TOKENS
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -219,6 +220,7 @@ def pipelined_fused_moe_gmm(
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
     is_sequence_parallel: bool = False,
+    fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> torch.Tensor:
     """Wrapper around fused_moe_gmm to pipeline DP/PCP/EP collectives and compute.
 
@@ -329,6 +331,7 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            fused_decode_max_tokens=fused_decode_max_tokens,
         )
 
         if parallel_size > 1:
@@ -417,6 +420,7 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            fused_decode_max_tokens=fused_decode_max_tokens,
         )
 
         # Reduce-scatter partial output for current chunk. The group's
