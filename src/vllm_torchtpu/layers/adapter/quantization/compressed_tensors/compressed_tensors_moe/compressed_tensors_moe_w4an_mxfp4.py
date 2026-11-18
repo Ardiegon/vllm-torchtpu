@@ -116,6 +116,7 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
     """
 
     _fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS
+    _ep_overlap_armed: bool = False
 
     @property
     def is_monolithic(self) -> bool:
@@ -124,8 +125,11 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
     @property
     def supports_internal_mk(self) -> bool:
         # We need to take control of collective communication (AllGather/ReduceScatter)
-        # to pipeline them with MoE computation when chunking is enabled.
-        return enable_pipelined_collective_and_compute()
+        # to pipeline them with MoE computation when chunking is enabled, or when
+        # KimiMoE arms its 2-D (dp, tp) EP-overlap op on local DP rows.
+        return enable_pipelined_collective_and_compute() or bool(
+            getattr(self, "_ep_overlap_armed", False)
+        )
 
     @staticmethod
     def _loaded_data(parameter: torch.nn.Parameter) -> torch.Tensor:
