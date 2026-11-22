@@ -985,6 +985,8 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _reorder_batch_for_rpa=lambda _so: (0, 0),
         _count_input_chunks=lambda _so: (len(chunk_spans), 2),
         _dp_coordinated_step=lambda *_a, **_kw: (None, len(chunk_spans)),
+        _any_final_or_decode=lambda _so: True,
+        _dp_step_any_final_or_decode=True,
         _dp_local_prompt_logprob_rows=lambda _so: 0,
         _dp_step_prompt_logprob_rows=0,
         _dp_num_tokens_across_dp=lambda _n: None,

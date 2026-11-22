@@ -87,6 +87,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _pre_async_results=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
+        _dp_step_any_final_or_decode=True,
         speculative_config=None,
         scheduler_config=SimpleNamespace(async_scheduling=False),
         _is_async_drafter=False,
@@ -255,6 +256,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _routed_experts=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
+        _dp_step_any_final_or_decode=True,
         _pp_is_first=True,
         _pp_is_last=True,
         _pp_pending_scheduler_output=None,
@@ -341,6 +343,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
     runner._stage_timing.take_samples.return_value = ([], [])
     for name in (
         "_any_decode",
+        "_any_final_or_decode",
         "_readmit_trimmed_drafts",
         "_spec_commit_layers",
         "_commit_spec_state",
