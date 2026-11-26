@@ -116,6 +116,7 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
     """
 
     _fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS
+    _ep_overlap_armed: bool = False
 
     @property
     def is_monolithic(self) -> bool:
@@ -124,8 +125,11 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
     @property
     def supports_internal_mk(self) -> bool:
         # We need to take control of collective communication (AllGather/ReduceScatter)
-        # to pipeline them with MoE computation when chunking is enabled.
-        return enable_pipelined_collective_and_compute()
+        # to pipeline them with MoE computation when chunking is enabled, or when
+        # KimiMoE arms its 2-D (dp, tp) EP-overlap op on local DP rows.
+        return enable_pipelined_collective_and_compute() or bool(
+            getattr(self, "_ep_overlap_armed", False)
+        )
 
     @staticmethod
     def _loaded_data(parameter: torch.nn.Parameter) -> torch.Tensor:
@@ -355,6 +359,7 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
             else FUSED_DECODE_MOE_MAX_TOKENS
         )
         prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=use_ep,
@@ -372,7 +377,12 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+        topk_weights, topk_ids = moe_routing.route(
+            layer,
+            x,
+            router_logits,
+            topk_weights_float32=self._tpu_topk_weights_float32,
+        )
 
         return self.apply_with_routing(
             layer,
@@ -403,13 +413,16 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         )
         # Ensure correct type for routing inputs
         topk_ids = topk_ids.to(torch.int32)
-        topk_weights = topk_weights.to(x.dtype)
+        topk_weights = topk_weights.to(
+            torch.float32 if self._tpu_topk_weights_float32 else x.dtype
+        )
 
         topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
             topk_ids, topk_weights, is_local_tensor=pipelined
         )
 
         kwargs = {
+            "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
             "w1": layer.w13_weight,
             "w2": layer.w2_weight,

@@ -135,8 +135,11 @@ def test_each_rank_learns_whether_any_rank_has_final_or_decode(
         runner._dp_coordinated_step(
             16 if rank in final_or_decode_ranks else 0,
             1 if rank in final_or_decode_ranks else 0,
+            local_prompt_logprob_rows=5 if rank == 1 else 0,
             local_any_final_or_decode=rank in final_or_decode_ranks,
         )
+    assert len(sent) == DP_SIZE
+    assert all(t.shape == (8,) for t in sent)
     reduced = torch.stack(sent).amax(dim=0)
     for rank, runner in enumerate(runners):
         group = SimpleNamespace(rank_in_group=rank, world_size=DP_SIZE, cpu_group=None)
@@ -149,8 +152,10 @@ def test_each_rank_learns_whether_any_rank_has_final_or_decode(
         runner._dp_coordinated_step(
             16 if rank in final_or_decode_ranks else 0,
             1 if rank in final_or_decode_ranks else 0,
+            local_prompt_logprob_rows=5 if rank == 1 else 0,
             local_any_final_or_decode=rank in final_or_decode_ranks,
         )
+    assert [r._dp_step_prompt_logprob_rows for r in runners] == [5] * DP_SIZE
     assert [r._dp_step_any_final_or_decode for r in runners] == expected
 
 

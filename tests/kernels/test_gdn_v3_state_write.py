@@ -495,8 +495,11 @@ def _run_real_kernel_verify_and_commit() -> None:
         assert not np.allclose(got_ssm[i], full_ssm, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("dynamic_tiling", [False, True])
 @pytest.mark.parametrize("chip", [pltpu.ChipVersion.TPU_7X, pltpu.ChipVersion.TPU_V6E])
-def test_fused_conv1d_gdn_traces_state_write_dmas_and_conv_offset(monkeypatch, chip):
+def test_fused_conv1d_gdn_traces_state_write_dmas_and_conv_offset(
+    monkeypatch, chip, dynamic_tiling
+):
     """CPU trace of `wrapper.fused_conv1d_gdn` across `ALL`, `NONE`, and `LAST`.
 
     Note: `pltpu.force_tpu_interpret_mode()` cannot execute unified-pool DMAs on
@@ -509,12 +512,15 @@ def test_fused_conv1d_gdn_traces_state_write_dmas_and_conv_offset(monkeypatch, c
     """
     info = pltpu.get_tpu_info_for_chip(chip, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    monkeypatch.setattr(wrapper.envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", dynamic_tiling)
+    wrapper.fused_conv1d_gdn.clear_cache()
 
     pool, _, conv_offset = _shared_pool()
     assert conv_offset == 260
     win = 4
     num_reqs = 2
     total_tokens = num_reqs * win
+    expected_seq_tile = 2 if dynamic_tiling else 1
 
     def _trace(state_write, *, ckpt_indices=None, window_lens=None, offset=conv_offset):
         return str(
@@ -561,13 +567,13 @@ def test_fused_conv1d_gdn_traces_state_write_dmas_and_conv_offset(monkeypatch, c
         ckpt_indices=jnp.arange(num_reqs * win, dtype=jnp.int32).reshape(num_reqs, win),
     )
 
-    # Windowed mode uses `seq_tile_size == 1`: each state region (SSM + conv = 2)
-    # starts 1 copy-out in `LAST`, `win` in `ALL`, and `0` in `NONE`.
+    # Each state region (SSM + conv = 2) starts `expected_seq_tile` copy-outs in
+    # `LAST`, `expected_seq_tile * win` in `ALL`, and `0` in `NONE`.
     starts_none = jaxpr_none.count("dma_start")
     starts_last = jaxpr_last.count("dma_start")
     starts_all = jaxpr_all.count("dma_start")
-    assert starts_last - starts_none == 2
-    assert starts_all - starts_none == 2 * win
+    assert starts_last - starts_none == 2 * expected_seq_tile
+    assert starts_all - starts_none == 2 * expected_seq_tile * win
 
     # `NONE` also omits the 4 copy-out waits (2 state regions x loop + epilogue).
     waits_none = jaxpr_none.count("dma_wait")

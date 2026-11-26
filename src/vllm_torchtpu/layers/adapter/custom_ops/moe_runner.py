@@ -15,6 +15,7 @@
 
 from collections.abc import Callable
 
+import torch
 from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
     RoutingSimulatorRouter,
 )
@@ -60,6 +61,17 @@ class VllmMoERunner(MoERunner):
         # Before the weights load, and whatever the quant method and kernel:
         # a placed layer loads its experts in slot order.
         expert_placement.apply(self)
+        self.capture_fn = None
+
+    @property
+    def capture_fn(self) -> Callable[[torch.Tensor], None] | None:
+        # pyrefly: ignore[bad-return]
+        return self.routed_experts.capture_fn
+
+    @capture_fn.setter
+    def capture_fn(self, fn: Callable[[torch.Tensor], None] | None) -> None:
+        # pyrefly: ignore[bad-argument-type]
+        self.routed_experts.capture_fn = fn
 
     def _take_over_moe_quant_config_init(self) -> None:
         routed_experts = self.routed_experts
@@ -137,6 +149,19 @@ class VllmMoERunner(MoERunner):
             fused_moe_ep_supported(owner)
             or adaptive_fused_moe_supported(owner)
             or _upstream_fused_output_is_reduced(self)
+        )
+
+    @property
+    def picks_experts_in_route(self) -> bool:
+        """Whether `route()` picks this layer's experts, so routed-experts
+        capture sees them. A layer armed with the fused EP, adaptive or
+        TP-decode kernel picks them inside the kernel instead. Arming is per
+        layer, so this is asked of each layer."""
+        quant_method = self._quant_method
+        return not (
+            fused_moe_ep_supported(quant_method)
+            or adaptive_fused_moe_supported(quant_method)
+            or moe_tp_decode_supported(quant_method)
         )
 
     def _fused_ep_owns_pcp_collectives(self) -> bool:

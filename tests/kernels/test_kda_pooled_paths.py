@@ -400,3 +400,78 @@ class TestVerifyCommitBuilder:
             torch.empty((8, H), dtype=torch.bfloat16),
         )
         assert out.shape == (8, H, D)
+
+    def test_rejects_beta_scale_and_unequal_head_widths(self, monkeypatch):
+        monkeypatch.setattr(kop, "supports_deferred_spec_commit", lambda _cfg: True)
+        vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=340))
+        with pytest.raises(NotImplementedError, match="beta_scale"):
+            kop.build_pooled_kda_verify_commit_ops(
+                "layers.0.attn",
+                lower_bound=LOWER_BOUND,
+                eps=EPS,
+                vllm_config=vllm_config,
+                num_spec_tokens=K_SPEC,
+                beta_scale=0.5,
+            )
+        pool = jnp.zeros((2, 34, PACK, LANES), jnp.bfloat16)
+        with pytest.raises(NotImplementedError, match="equal key and value head"):
+            kop.pooled_kda_verify(
+                jnp.zeros((8, H * (2 * D + 2 * D)), jnp.bfloat16),
+                jnp.zeros((8, H * D), jnp.bfloat16),
+                jnp.zeros((8, H), jnp.bfloat16),
+                jnp.zeros((8, H * 2 * D), jnp.bfloat16),
+                pool,
+                jnp.zeros((KS, 1, H * 4 * D), jnp.float32),
+                jnp.zeros((H,), jnp.float32),
+                jnp.zeros((H * D,), jnp.float32),
+                jnp.ones((2 * D,), jnp.float32),
+                jnp.array([0, 4, 8], jnp.int32),
+                jnp.array([0, 1], jnp.int32),
+                jnp.array([4, 4], jnp.int32),
+                jnp.array([2, 2, 2], jnp.int32),
+                jnp.zeros((8, H * 4 * D), jnp.bfloat16),
+                jnp.zeros((8, H * D), jnp.bfloat16),
+                jnp.zeros((8, H), jnp.bfloat16),
+                lower_bound=LOWER_BOUND,
+                eps=EPS,
+                pool_block_tokens=340,
+                num_spec_tokens=K_SPEC,
+            )
+        with pytest.raises(NotImplementedError, match="equal key and value head"):
+            kop.pooled_kda_commit(
+                pool,
+                jnp.zeros((8, H * 4 * D), jnp.bfloat16),
+                jnp.zeros((8, H * D), jnp.bfloat16),
+                jnp.zeros((8, H), jnp.bfloat16),
+                jnp.zeros((KS, 1, H * 4 * D), jnp.float32),
+                jnp.zeros((H,), jnp.float32),
+                jnp.zeros((H * D,), jnp.float32),
+                jnp.array([0, 4, 8], jnp.int32),
+                jnp.array([0, 1], jnp.int32),
+                jnp.array([4, 4], jnp.int32),
+                jnp.array([2, 2, 2], jnp.int32),
+                jnp.array([2, 2], jnp.int32),
+                lower_bound=LOWER_BOUND,
+                pool_block_tokens=340,
+                num_spec_tokens=K_SPEC,
+            )
+        with pytest.raises(NotImplementedError, match="equal key and value head"):
+            kop._pooled_kda_core(
+                jnp.zeros((2, H * 4 * D), jnp.bfloat16),
+                jnp.zeros((2, H * D), jnp.bfloat16),
+                jnp.zeros((2, H), jnp.bfloat16),
+                jnp.zeros((2, H * 2 * D), jnp.bfloat16),
+                pool,
+                jnp.zeros((KS, 1, H * 4 * D), jnp.float32),
+                jnp.zeros((H,), jnp.float32),
+                jnp.zeros((H * D,), jnp.float32),
+                jnp.ones((2 * D,), jnp.float32),
+                jnp.array([0, 1, 2], jnp.int32),
+                jnp.array([0, 1], jnp.int32),
+                jnp.array([1, 1], jnp.int32),
+                jnp.array([2, 2, 2], jnp.int32),
+                lower_bound=LOWER_BOUND,
+                eps=EPS,
+                pool_block_tokens=340,
+                num_spec_tokens=0,
+            )

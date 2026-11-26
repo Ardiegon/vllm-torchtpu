@@ -78,6 +78,7 @@ from __future__ import annotations
 
 import enum
 import hashlib
+import itertools
 import math
 import os
 import socket
@@ -109,6 +110,7 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
@@ -117,6 +119,7 @@ from vllm_torchtpu.offload.block_major_layout import (
     BlockMajorContract,
     resolve_block_major_contract,
 )
+from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
 
 if TYPE_CHECKING:
     import torch
@@ -203,6 +206,48 @@ def all_ranks_kv_bytes_per_block() -> int | None:
     return _all_ranks_kv_bytes_per_block
 
 
+# Per-layer KV cache specs of every worker, recorded from the per-worker KV
+# cache configs with the bytes per block (see
+# ``_patch_vllm_offload_all_ranks_kv_bytes``). The scheduler's own config keeps
+# one spec per `UniformTypeKVCacheSpecs` group, so this is where it sees every
+# layer. None until recorded.
+_all_ranks_leaf_kv_cache_specs: tuple[Any, ...] | None = None
+
+
+def record_all_ranks_leaf_kv_cache_specs(
+    kv_cache_configs: Sequence[Any],
+) -> tuple[Any, ...]:
+    """Remember the per-layer specs behind every worker's KV cache groups.
+
+    Called where `record_all_ranks_kv_bytes_per_block` is, from the same list,
+    so the engine core and each worker record the same specs.
+    """
+    global _all_ranks_leaf_kv_cache_specs
+    _all_ranks_leaf_kv_cache_specs = tuple(
+        leaf
+        for cfg in kv_cache_configs
+        for group in cfg.kv_cache_groups
+        for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
+    )
+    return _all_ranks_leaf_kv_cache_specs
+
+
+def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
+    """The recorded per-layer specs of all workers; RuntimeError if nothing
+    was recorded. The engine core and every worker record before the
+    offloading spec is built, and the scheduler's own config, which keeps
+    one spec per group, cannot stand in for them."""
+    leaves = _all_ranks_leaf_kv_cache_specs
+    if leaves is None:
+        raise RuntimeError(
+            "TPURaidenOffloadingConnector: the per-layer KV cache specs of the "
+            "workers were not recorded before the KV geometry was resolved, so "
+            "the scheduler, whose KV cache config keeps one spec per group, "
+            "cannot see every layer"
+        )
+    return leaves
+
+
 def iter_leaf_kv_cache_specs(kv_cache_spec):
     """Yield the per-layer specs behind a KV cache group spec."""
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
@@ -214,14 +259,45 @@ def iter_leaf_kv_cache_specs(kv_cache_spec):
         yield kv_cache_spec
 
 
-def has_multi_shapes_kv_caches(vllm_config: VllmConfig) -> bool:
-    """Whether this model's KV cache consists of multiple tensors
-    of different shapes.
+def _attention_geometry_key(spec: Any) -> tuple[Any, ...]:
+    """The fields two attention specs must share to tile one common row:
+    `(block_size, num_kv_heads, head_size, dtype, page_size_bytes)`.
+
+    `resolve_attention_geometry` requires every attention group to agree on
+    them; `has_multi_shapes_kv_caches` takes the per-array path when the
+    MLA-family layers do not.
     """
-    return vllm_config.model_config.architecture in (
-        "DeepseekV4ForCausalLM",
-        "GlmMoeDsaForCausalLM",
+    return (
+        spec.block_size,
+        spec.num_kv_heads,
+        spec.head_size,
+        spec.dtype,
+        spec.page_size_bytes,
     )
+
+
+def has_multi_shapes_kv_caches() -> bool:
+    """Whether the KV cache holds MLA-family arrays of different shapes.
+
+    Such a cache (MLA latents next to indexer keys, compressed or
+    sliding-window MLA states) is registered array by array instead of tiling
+    one common row; see `resolve_kernel_geometry`. Decided from the per-layer
+    specs of all workers as recorded by `record_all_ranks_leaf_kv_cache_specs`,
+    so the scheduler, whose KV cache config keeps one spec per group, and the
+    workers decide alike. Two MLA-family layers differ when their
+    `_attention_geometry_key` differs.
+
+    Raises RuntimeError when nothing was recorded.
+    """
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+
+    leaves = _require_all_ranks_leaf_kv_cache_specs()
+    geometries = {
+        _attention_geometry_key(leaf)
+        for leaf in leaves
+        if isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec))
+    }
+    return len(geometries) > 1
 
 
 class RaidenLoadStoreSpec(LoadStoreSpec):
@@ -233,11 +309,20 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
     `pinned` is set to False if `prepare_load` lost the race against eviction
     before acquiring pins. The load job then fails cleanly at submit time,
     allowing vLLM to recompute the blocks.
+
+    `key_sources` has, for each key of a pinned load, the tier that the load
+    reads each of its sub-blocks from.
     """
 
-    def __init__(self, keys: list[OffloadKey], pinned: bool = True):
+    def __init__(
+        self,
+        keys: list[OffloadKey],
+        pinned: bool = True,
+        key_sources: Mapping[OffloadKey, SubBlockSourceCounts] | None = None,
+    ):
         self.keys = keys
         self.pinned = pinned
+        self.key_sources = key_sources or {}
 
     def __repr__(self) -> str:
         return (
@@ -799,7 +884,41 @@ class RaidenOffloadingManager(OffloadingManager):
                 return RaidenLoadStoreSpec(keys, pinned=False)
             idx = resolved_to
         self._pending_remote_slices.update(remote_slices)
-        return RaidenLoadStoreSpec(keys)
+        return RaidenLoadStoreSpec(
+            keys, key_sources=self._key_sources(keys, sub_hashes, remote_slices)
+        )
+
+    def _key_sources(
+        self,
+        keys: list[OffloadKey],
+        sub_hashes: list[bytes],
+        remote_slices: Mapping[bytes, Any],
+    ) -> dict[OffloadKey, SubBlockSourceCounts]:
+        """The tier that `submit_load_job` reads each sub-block of each key from.
+
+        `remote_slices` has Raiden's location record of each sub-block that is not
+        read from the host pool: a peer's block (`REMOTE`) or a storage block.
+        """
+        factor = self._device_block_size_factor
+        if not remote_slices:
+            # The common load, all in the host pool: one tuple for every key.
+            all_host: SubBlockSourceCounts = ((CacheHitSource.HOST, factor),)
+            return dict.fromkeys(keys, all_host)
+        key_sources: dict[OffloadKey, SubBlockSourceCounts] = {}
+        for key_idx, key in enumerate(keys):
+            sources = []
+            for sub_hash in sub_hashes[key_idx * factor : (key_idx + 1) * factor]:
+                block = remote_slices.get(sub_hash)
+                if block is None:
+                    sources.append(CacheHitSource.HOST)
+                elif block.status == self._block_status.REMOTE:
+                    sources.append(CacheHitSource.P2P)
+                else:  # SHARED_STORAGE
+                    sources.append(CacheHitSource.DISK)
+            key_sources[key] = tuple(
+                (source, len(list(run))) for source, run in itertools.groupby(sources)
+            )
+        return key_sources
 
     def prepare_store(self, keys, req_context: ReqContext) -> PrepareStoreOutput | None:
         # The Raiden directory is the sole authority on what is stored: probe
@@ -1629,14 +1748,7 @@ def resolve_attention_geometry(
         )
         spec0 = attn_specs[0]
         assert all(
-            (s.block_size, s.num_kv_heads, s.head_size, s.dtype, s.page_size_bytes)
-            == (
-                spec0.block_size,
-                spec0.num_kv_heads,
-                spec0.head_size,
-                spec0.dtype,
-                spec0.page_size_bytes,
-            )
+            _attention_geometry_key(s) == _attention_geometry_key(spec0)
             for s in attn_specs
         ), "TPURaidenOffloadingConnector: attention groups disagree on geometry"
         # Ensure all groups share the unified pool's padded page size.
@@ -1649,10 +1761,12 @@ def resolve_attention_geometry(
 
     from vllm.config import set_current_vllm_config
 
-    attn_backend = TpuPlatform._find_non_ssm_backend(vllm_config)
+    # Shape spec0 with the backend that lays out the plain `Attention` caches,
+    # as the runner does (the first backend when there are none).
+    attn_backend = TpuPlatform._find_dense_attention_backend(vllm_config)
     if attn_backend is None:
         # In the EngineCore process, the model is not instantiated, so
-        # _find_non_ssm_backend returns None. Resolve the attention backend
+        # _find_dense_attention_backend returns None. Resolve the attention backend
         # directly via get_attn_backend using the model configuration.
         from vllm.v1.attention.selector import get_attn_backend
 
@@ -1695,7 +1809,7 @@ def resolve_kernel_geometry(
     Shared between the scheduler (capacity sizing, sub-hash factor) and worker ranks
     (device view reconstruction) to guarantee exact geometry parity.
     """
-    if has_multi_shapes_kv_caches(vllm_config):
+    if has_multi_shapes_kv_caches():
         return _resolve_multi_shapes_kv_geometry(kv_cache_config)
     spec0, kernel_block_size, per_block_shape = resolve_attention_geometry(
         vllm_config, kv_cache_config

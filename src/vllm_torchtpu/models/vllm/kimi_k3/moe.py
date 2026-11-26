@@ -40,6 +40,7 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dp_tp_mesh import build_dp_tp_mesh
+from vllm_torchtpu.distributed.ep_mesh import ep_device_ids
 from vllm_torchtpu.distributed.intra_chip import get_intra_chip_group
 from vllm_torchtpu.distributed.pcp import get_pcp_world_size
 from vllm_torchtpu.kernels.megablox.gmm_v6e_planar_t_b11 import (
@@ -67,6 +68,7 @@ from vllm_torchtpu.layers.adapter.moe_hierarchical import (
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
     VllmCompressedTensorsW4ANMxfp4MoEMethod,
 )
+from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 from vllm_torchtpu.tpu_info import get_chip_version
 from vllm_torchtpu.utils import fresh_buffer
 
@@ -303,10 +305,17 @@ class KimiMoE(nn.Module):
             self.experts.moe_config.intermediate_size_per_partition_unpadded = (
                 config.moe_intermediate_size // moe_tp_size
             )
+        vllm_config = get_current_vllm_config_or_none()
         self._uses_ep_overlap = (
             self._resolve_ep_overlap_layout()
             and self._routed_experts_load_as_planar_t()
+            and not get_moe_reference_parity(vllm_config).topk_weights_float32
         )
+        if self._uses_ep_overlap:
+            cast(
+                VllmCompressedTensorsW4ANMxfp4MoEMethod,
+                self.experts.routed_experts.quant_method,
+            )._ep_overlap_armed = True
 
     def initialize_dummy_router(self) -> None:
         """Use fan-in random weights and fixed, distinct random layer biases.
@@ -470,6 +479,7 @@ class KimiMoE(nn.Module):
             dtype=torch.int32,
             device=self.w_shared_gu.device,
         )
+        ep_device_ids()
         self._ep_overlap_op = build_kimi_moe_ep_overlap_op(build_dp_tp_mesh(), cfg)
 
     def forward(
@@ -533,13 +543,19 @@ class KimiMoE(nn.Module):
             latent, _ = self.routed_expert_down_proj(latent)
         routed = self.experts.routed_experts
         if sequence_parallel:
-            weights, ids = moe_routing.route(routed, latent, router_logits)
+            method = cast(
+                "VllmCompressedTensorsW4ANMxfp4MoEMethod", routed.quant_method
+            )
+            weights, ids = moe_routing.route(
+                routed,
+                latent,
+                router_logits,
+                topk_weights_float32=method._tpu_topk_weights_float32,
+            )
             latent, weights, ids = group.gather_moe_inputs(
                 latent, weights, ids, num_experts=self.gate.output_size
             )
-            output = cast(
-                "VllmCompressedTensorsW4ANMxfp4MoEMethod", routed.quant_method
-            ).apply_with_routing(routed, latent, weights, ids)
+            output = method.apply_with_routing(routed, latent, weights, ids)
         else:
             output = routed.quant_method.apply_monolithic(routed, latent, router_logits)
         output = (
