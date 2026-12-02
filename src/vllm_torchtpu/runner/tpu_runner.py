@@ -245,7 +245,7 @@ if TYPE_CHECKING:
 
 @runtime_checkable
 class SpecStateCommitLayer(Protocol):
-    """A recurrent-state layer whose verify forward has no side effects."""
+    """A recurrent-state layer that defers writing verify state until `commit_spec`."""
 
     prefix: str
     num_spec_tokens: int
@@ -371,7 +371,7 @@ def _check_single_chunk_spec_commit(
         raise NotImplementedError(
             "Speculative verify with deferred state commit supports "
             f"single-chunk steps only (got {num_chunks} forward chunks); "
-            "lower max_num_batched_tokens or disable chunking."
+            "lower max_num_seqs or disable multi-chunk runner execution."
         )
 
 
@@ -5360,8 +5360,9 @@ class TPUModelRunner(GPUModelRunner):
             )
             self._spec_commit_layers_cache = layers
             if layers:
-                self._spec_commit_fn = _tpu_compile(
-                    functools.partial(_spec_state_commit_impl, layers)
+                fn = functools.partial(_spec_state_commit_impl, layers)
+                self._spec_commit_fn = (
+                    _tpu_compile(fn) if self.device.type == "tpu" else fn
                 )
         return layers
 
@@ -5385,11 +5386,14 @@ class TPUModelRunner(GPUModelRunner):
             )
         else:
             rows = min(width, int(next_tokens.shape[0]))
-            num_valid = (next_tokens[:rows] != INVALID_TOKEN_ID).sum(dim=1)
-            accepted = torch.zeros((width,), dtype=torch.int32, device=self.device)
-            accepted[:rows] = num_valid.to(torch.int32)
-        if num_reqs < width:
-            accepted[num_reqs:] = 0
+            accepted = (next_tokens[:rows] != INVALID_TOKEN_ID).sum(
+                dim=1, dtype=torch.int32
+            )
+            if rows < width:
+                accepted = torch.nn.functional.pad(accepted, (0, width - rows))
+        row_idx = torch.arange(width, dtype=torch.int32, device=self.device)
+        num_reqs_t = torch.tensor(num_reqs, dtype=torch.int32, device=self.device)
+        accepted = torch.where(row_idx < num_reqs_t, accepted, 0)
         window_distribution = first.mamba_request_distribution
         if window_distribution is None:
             window_distribution = first.request_distribution

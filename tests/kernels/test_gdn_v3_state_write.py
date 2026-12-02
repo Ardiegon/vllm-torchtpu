@@ -109,11 +109,8 @@ class TestStateWrite:
         cfg = _cfg(state_write)
         assert cfg.get_kernel_name() == f"fused_conv1d_kda_batched_b1_c8{suffix}"
         md = cfg.get_metadata()
-        if state_write == config.StateWrite.ALL:
-            assert "state_write" not in md
-        else:
-            assert md["state_write"] == str(state_write)
-            assert type(md["state_write"]) is str
+        assert md["state_write"] == str(state_write)
+        assert isinstance(md["state_write"], str)
 
     def test_shared_conv_granule_offset_overrides_default_ssm_size(self):
         # Default assumes zero row padding (2 * 128 = 256 granules); MLA's
@@ -161,6 +158,31 @@ class TestStateOutBufferedRef:
         stub, _ = self._stub(config.StateWrite.NONE, None)
         with pytest.raises(AssertionError):
             memory_ref.StateOutBufferedRef._num_written(stub, 0, 0)
+
+    def test_batched_metadata_pads_smem_arrays_to_tile_size(self):
+        cfg = _cfg(config.StateWrite.LAST, tile=4)
+        md = metadata.compute_batched_seq_metadata(
+            cfg=cfg,
+            seq_lens=jnp.asarray([12, 9, 5], jnp.int32),
+            query_start_loc=jnp.asarray([0, 4, 8, 12], jnp.int32),
+            state_indices=jnp.asarray([1, 2, 3], jnp.int32),
+            read_offsets=jnp.zeros((3,), jnp.int32),
+            end_seq=jnp.asarray(3, jnp.int32),
+            window_lens=jnp.asarray([3, 1, 2], jnp.int32),
+        )
+        for wrapper_ref in (
+            md.p_id_to_s_idx,
+            md.p_id_to_r_base,
+            md.p_id_to_r_size,
+            md.p_id_is_first_tile,
+            md.p_id_is_last_tile,
+        ):
+            assert wrapper_ref.data.shape == (4,)
+        assert int(md.p_id_to_s_idx[0, 3]) == 0
+        assert int(md.p_id_to_r_base[0, 3]) == 0
+        assert int(md.p_id_to_r_size[0, 3]) == 0
+        assert not bool(md.p_id_is_first_tile[0, 3])
+        assert not bool(md.p_id_is_last_tile[0, 3])
 
 
 class TestFusedConv1dGdnArgumentChecks:
