@@ -263,3 +263,43 @@ def test_k3_dspark_model_tp_sharded_context_matches_replicated(monkeypatch):
     )
     assert indiv_model.context_tp_shards == 1
     assert indiv_model.context_kv_proj.disable_tp is True
+
+
+def test_k3_dspark_declares_speculator_config_class():
+    """vLLM v0.34+ rewrites DSpark drafts without speculator_config_class to DSv4."""
+    from vllm.model_executor.models.registry import _ModelInfo
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    from vllm_torchtpu.models.vllm.kimi_k3.dspark import K3DSparkForCausalLM
+
+    assert K3DSparkForCausalLM.speculator_config_class is DSparkSpeculatorConfig
+    info = _ModelInfo.from_model_cls(K3DSparkForCausalLM)
+    assert info.speculator_config_class == (
+        f"{DSparkSpeculatorConfig.__module__}.{DSparkSpeculatorConfig.__qualname__}"
+    )
+
+    draft_hf = SimpleNamespace(
+        model_type="k3_dspark",
+        architectures=["K3DSparkModel"],
+    )
+    draft_cfg = SimpleNamespace(
+        speculator_config_class=info.speculator_config_class,
+        architectures=["K3DSparkModel"],
+        hf_config=draft_hf,
+        quantization=None,
+    )
+    target_cfg = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="kimi_k3"),
+        quantization="compressed-tensors",
+    )
+    spec = SimpleNamespace(
+        draft_model_config=draft_cfg,
+        target_model_config=target_cfg,
+        kv_cache_dtype="auto",
+        update_arch_=lambda: (_ for _ in ()).throw(
+            AssertionError("standalone K3DSparkModel must not rewrite arch")
+        ),
+    )
+    DSparkSpeculatorConfig.adapt_draft_model_config(spec)
+    assert draft_hf.model_type == "k3_dspark"
+    assert draft_hf.architectures == ["K3DSparkModel"]
