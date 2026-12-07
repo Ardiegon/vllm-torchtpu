@@ -42,7 +42,7 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, int], Callable
+    tuple[int, str, bool, Any, bool, bool, bool, bool, int], Callable
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -223,6 +223,7 @@ def _build_fused_moe_custom_op(
     skip_padded_tokens: bool,
     rhs_quant_dtype=None,
     topk_weights_float32: bool = False,
+    return_rows: bool = False,
     fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
@@ -249,6 +250,7 @@ def _build_fused_moe_custom_op(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
+        return_rows=return_rows,
         fused_decode_max_tokens=fused_decode_max_tokens,
     )
 
@@ -257,6 +259,9 @@ def _build_fused_moe_custom_op(
     # We must overwrite the default fake implementation as vLLM uses dynamic
     # dimensions for the hidden_states.
     def _fake_fused_moe(hidden_states, *args, **kwargs):
+        if return_rows:
+            num_tokens, hidden_size = hidden_states.shape
+            return hidden_states.new_empty((num_tokens, topk, hidden_size))
         return torch.empty_like(hidden_states)
 
     fused_moe_kernel_impl.register_fake(_fake_fused_moe)
@@ -272,6 +277,7 @@ def _get_fused_moe_custom_op(
     skip_padded_tokens: bool,
     has_row_info: bool,
     topk_weights_float32: bool = False,
+    return_rows: bool = False,
     fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
@@ -284,6 +290,7 @@ def _get_fused_moe_custom_op(
         skip_padded_tokens,
         topk_weights_float32,
         has_row_info,
+        return_rows,
         fused_decode_max_tokens,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
@@ -295,6 +302,7 @@ def _get_fused_moe_custom_op(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            return_rows=return_rows,
             fused_decode_max_tokens=fused_decode_max_tokens,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
@@ -310,6 +318,7 @@ def prebuild_fused_moe_kernel(
     skip_padded_tokens: bool | None = None,
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
+    return_rows: bool = False,
     fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
@@ -327,6 +336,7 @@ def prebuild_fused_moe_kernel(
         skip_padded_tokens=skip_padded_tokens,
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
+        return_rows=return_rows,
         fused_decode_max_tokens=fused_decode_max_tokens,
     )
 
@@ -348,6 +358,7 @@ def fused_moe_gmm(
     skip_padded_tokens: bool | None = None,
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
+    return_rows: bool = False,
     fused_decode_max_tokens: int = FUSED_DECODE_MOE_MAX_TOKENS,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
@@ -365,6 +376,9 @@ def fused_moe_gmm(
     program identical across ranks. The kernel remaps global ids to local ids
     with an elementwise subtract and masks non-local experts. When present,
     the sparse-core parity path dispatches ragged gather/gather-reduce.
+
+    With ``return_rows`` the result is the unweighted expert rows
+    [num_tokens, topk, hidden].
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -377,6 +391,7 @@ def fused_moe_gmm(
         skip_padded_tokens=skip_padded_tokens,
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
+        return_rows=return_rows,
         fused_decode_max_tokens=fused_decode_max_tokens,
     )
     if experts_start is None:

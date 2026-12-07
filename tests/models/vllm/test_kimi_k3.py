@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -33,6 +35,7 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv, statically_known_tru
 from torch_tpu._internal.pallas import pallas as pallas_impl
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import CompilationMode, VllmConfig, set_current_vllm_config
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from vllm.model_executor.models.interfaces import supports_pp
@@ -46,10 +49,12 @@ import vllm_torchtpu.models.vllm.kimi_k3 as kimi
 import vllm_torchtpu.models.vllm.kimi_k3.attention as kimi_attention
 import vllm_torchtpu.models.vllm.kimi_k3.model as kimi_model
 import vllm_torchtpu.models.vllm.kimi_k3.moe as kimi_moe
+from tests.distributed.tpu_test_utils import run_in_isolated_process
 from vllm_torchtpu.compilation.shape_variants import trace_shape_env, unsupported_reason
 from vllm_torchtpu.distributed import pallas_shapes
 from vllm_torchtpu.kernels.kimi_k3.collectives import ring_tables
 from vllm_torchtpu.layers import register_layers
+from vllm_torchtpu.layers.adapter import kda_attention, latent_moe
 from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op as kimi_custom_ops
 from vllm_torchtpu.models.vllm.kimi_k3 import (
     KimiDeltaAttention,
@@ -64,7 +69,7 @@ from vllm_torchtpu.models.vllm.kimi_k3.collective_ops import (
     FusedPrefillCollectives,
     TokenShardCollectives,
 )
-from vllm_torchtpu.models.vllm.kimi_k3.layers import AttentionResidual, SituAndMul
+from vllm_torchtpu.models.vllm.kimi_k3.layers import AttentionResidual
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -164,41 +169,6 @@ def test_kimi_k3_navit_resize_aligns_to_merged_patches() -> None:
     assert (resized["new_width"] + resized["pad_width"]) % 28 == 0
     assert (resized["new_height"] + resized["pad_height"]) % 28 == 0
     assert resized["num_tokens"] == 45
-
-
-def test_kimi_k3_scatter_free_embedding_merge() -> None:
-    model = KimiK3ForConditionalGeneration.__new__(KimiK3ForConditionalGeneration)
-    nn.Module.__init__(model)
-    model._has_oov_mm_tokens = False
-    language_model = nn.Module()
-    language_model.embed_input_ids = lambda ids: torch.stack(  # type: ignore[method-assign]
-        (ids.float(), ids.float() + 10), dim=-1
-    )
-    model.language_model = language_model
-    model._language_model_names = ["language_model"]
-
-    input_ids = torch.tensor([1, 2, 3, 4])
-    is_multimodal = torch.tensor([False, True, True, False])
-    media = [torch.tensor([[20.0, 21.0], [30.0, 31.0]])]
-    actual = model.embed_input_ids(input_ids, media, is_multimodal=is_multimodal)
-    expected = torch.tensor([[1.0, 11.0], [20.0, 21.0], [30.0, 31.0], [4.0, 14.0]])
-    torch.testing.assert_close(actual, expected)
-
-    with pytest.raises(ValueError, match="1 multimodal tokens to 2"):
-        model.embed_input_ids(input_ids, [media[0][:1]], is_multimodal=is_multimodal)
-
-
-@pytest.mark.parametrize("linear_beta", [None, 25.0])
-def test_situ_and_mul(linear_beta: float | None) -> None:
-    activation = SituAndMul(beta=4.0, linear_beta=linear_beta)
-    inputs = torch.tensor([[-3.0, 0.5, 7.0, -30.0, 2.0, 40.0]])
-    gate, up = inputs.chunk(2, dim=-1)
-    expected_gate = 4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)
-    expected_up = (
-        up if linear_beta is None else linear_beta * torch.tanh(up / linear_beta)
-    )
-
-    torch.testing.assert_close(activation(inputs), expected_gate * expected_up)
 
 
 def test_checkpoint_name_mapping_is_conditional_for_mla() -> None:
@@ -388,10 +358,10 @@ def test_small_experts_use_current_padded_weight_location(
         fused_moe_args.update(kwargs)
         return FakeRunner()
 
-    monkeypatch.setattr(kimi_moe, "get_tensor_model_parallel_world_size", lambda: 8)
-    monkeypatch.setattr(kimi_moe, "GateLinear", FakeGate)
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(latent_moe, "GateLinear", FakeGate)
     monkeypatch.setattr(kimi_moe, "KimiMLP", FakeMLP)
-    monkeypatch.setattr(kimi_moe, "FusedMoEFactory", fake_fused_moe)
+    monkeypatch.setattr(latent_moe, "FusedMoEFactory", fake_fused_moe)
     config = KimiLinearConfig(
         hidden_size=16,
         hidden_act="silu",
@@ -440,11 +410,11 @@ def test_expert_parallelism_keeps_native_intermediate_size(
         speculative_config=None,
     )
     monkeypatch.setattr(
-        kimi_moe, "get_current_vllm_config_or_none", lambda: vllm_config
+        latent_moe, "get_current_vllm_config_or_none", lambda: vllm_config
     )
-    monkeypatch.setattr(kimi_moe, "get_tensor_model_parallel_world_size", lambda: 8)
-    monkeypatch.setattr(kimi_moe, "GateLinear", FakeGate)
-    monkeypatch.setattr(kimi_moe, "FusedMoEFactory", fake_fused_moe)
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(latent_moe, "GateLinear", FakeGate)
+    monkeypatch.setattr(latent_moe, "FusedMoEFactory", fake_fused_moe)
     config = KimiLinearConfig(
         hidden_size=16,
         hidden_act="silu",
@@ -477,9 +447,9 @@ def test_situ_moe_uses_tpu_activation_descriptor(
         fused_moe_args.update(kwargs)
         return FakeRunner()
 
-    monkeypatch.setattr(kimi_moe, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(kimi_moe, "GateLinear", FakeGate)
-    monkeypatch.setattr(kimi_moe, "FusedMoEFactory", fake_fused_moe)
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(latent_moe, "GateLinear", FakeGate)
+    monkeypatch.setattr(latent_moe, "FusedMoEFactory", fake_fused_moe)
     config = KimiLinearConfig(
         hidden_size=16,
         hidden_act="situ",
@@ -495,23 +465,6 @@ def test_situ_moe_uses_tpu_activation_descriptor(
     assert fused_moe_args["activation"] == "situ"
     assert fused_moe_args["activation_situ_beta"] == 4.0
     assert fused_moe_args["activation_situ_linear_beta"] == 25.0
-
-
-def test_latent_moe_transform_leaves_reduction_to_vllm_runner() -> None:
-    class SquareNorm(nn.Module):
-        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            return hidden_states.square()
-
-    class IdentityLinear(nn.Module):
-        def forward(self, hidden_states: torch.Tensor):
-            return hidden_states, None
-
-    transform = kimi_moe.KimiRoutedOutputTransform(SquareNorm(), IdentityLinear())
-    hidden_states = torch.tensor([[2.0, 3.0]])
-
-    # vLLM v0.27 reduces the routed latent output before invoking this
-    # nonlinear transform. Reducing again here underweights it at TP > 1.
-    torch.testing.assert_close(transform(hidden_states), hidden_states.square())
 
 
 def test_model_has_no_public_cache_or_pp_api() -> None:
@@ -777,36 +730,6 @@ def test_mixed_parallel_merged_linear_rejects_tp_indivisible_output(
         )
 
 
-def test_kda_state_dtype_reads_model_and_cache_config() -> None:
-    """`kda_state_dtype` returns the storage dtypes for a KDA layer's two
-    state tensors. The conv state is always fp32 (the fused conv1d kernel
-    needs it), regardless of the model dtype or `mamba_cache_dtype`; the
-    recurrent state follows vLLM's usual KDA rule."""
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        cache_config=SimpleNamespace(mamba_cache_dtype="auto"),
-    )
-    conv_dtype, recurrent_dtype = kimi_attention.kda_state_dtype(vllm_config)
-    assert conv_dtype == torch.float32
-    assert recurrent_dtype == torch.float32
-
-
-def test_load_a_log_flattens_legacy_layout_and_shards_by_rank(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`_load_a_log` is the weight loader for the KDA `A_log` parameter.
-    Older checkpoints store it as `[1, 1, H, 1]` and newer ones as `[H]`;
-    either way each TP rank keeps only its own slice of the H heads. With
-    H=4 and a 2-head local parameter, rank 1 gets heads 2 and 3."""
-    monkeypatch.setattr(kimi_attention, "get_tensor_model_parallel_rank", lambda: 1)
-    param = torch.empty(2)
-    loaded = torch.arange(4, dtype=torch.float32).view(1, 1, 4, 1)
-
-    kimi_attention._load_a_log(param, loaded)
-
-    torch.testing.assert_close(param, torch.tensor([2.0, 3.0]))
-
-
 class _Projection(nn.Module):
     def __init__(self, output_size: int) -> None:
         super().__init__()
@@ -832,6 +755,13 @@ class _ConvWeight(nn.Module):
         self.weight = nn.Parameter(torch.ones(4, 1, 3))
 
 
+def _set_kda_dims(layer, *, conv_size: int, num_heads: int, head_dim: int) -> None:
+    """Set the per-rank sizes the shared `KdaAttention.__init__` derives."""
+    layer.conv_size, layer.num_heads = conv_size, num_heads
+    layer.head_k_dim = layer.head_v_dim = layer.gate_rank = head_dim
+    layer.local_key_size = layer.local_value_size = num_heads * head_dim
+
+
 def test_kda_forward_dispatches_to_both_custom_ops(monkeypatch) -> None:
     group = SimpleNamespace(all_reduce=lambda x: x)
     monkeypatch.setattr(kimi_attention, "get_tp_group", lambda: group)
@@ -842,9 +772,6 @@ def test_kda_forward_dispatches_to_both_custom_ops(monkeypatch) -> None:
     layer.fused_fa_ga_proj = _Projection(4)
     layer.f_a_proj = None
     layer.g_proj = None
-    layer.local_projection_size = 4
-    layer.num_heads = 2
-    layer.head_dim = 2
     layer.f_b_proj = _Projection(4)
     layer.g_b_proj = _Projection(4)
     layer.o_proj = _IdentityProjection()
@@ -852,9 +779,9 @@ def test_kda_forward_dispatches_to_both_custom_ops(monkeypatch) -> None:
     layer.k_conv1d = _ConvWeight()
     layer.v_conv1d = _ConvWeight()
     # The ops take the fused conv weight, built once at load time.
-    layer.conv_size, layer.num_heads, layer.head_dim = 3, 2, 2
+    _set_kda_dims(layer, conv_size=3, num_heads=2, head_dim=2)
     layer.use_full_rank_gate = False
-    KimiDeltaAttention.process_weights_after_loading(layer, act_dtype=torch.bfloat16)
+    KimiDeltaAttention.process_weights_after_loading(layer)
     layer.o_norm = SimpleNamespace(weight=torch.ones(2))
     layer.A_log = nn.Parameter(torch.zeros(2))
     layer.dt_bias = nn.Parameter(torch.zeros(4))
@@ -904,16 +831,15 @@ def test_kda_forward_dispatches_to_pooled_op_on_singleton_cache(
     layer.fused_fa_ga_proj = _Projection(4)
     layer.f_a_proj = None
     layer.g_proj = None
-    layer.local_projection_size = 4
     layer.f_b_proj = _Projection(4)
     layer.g_b_proj = _Projection(4)
     layer.o_proj = _IdentityProjection()
     layer.q_conv1d = _ConvWeight()
     layer.k_conv1d = _ConvWeight()
     layer.v_conv1d = _ConvWeight()
-    layer.conv_size, layer.num_heads, layer.head_dim = 3, 2, 2
+    _set_kda_dims(layer, conv_size=3, num_heads=2, head_dim=2)
     layer.use_full_rank_gate = False
-    KimiDeltaAttention.process_weights_after_loading(layer, act_dtype=torch.bfloat16)
+    KimiDeltaAttention.process_weights_after_loading(layer)
     layer.o_norm = SimpleNamespace(weight=torch.ones(2))
     layer.A_log = nn.Parameter(torch.zeros(2))
     layer.dt_bias = nn.Parameter(torch.zeros(4))
@@ -1020,24 +946,24 @@ def _patch_kda_construction_deps(monkeypatch: pytest.MonkeyPatch) -> None:
         "ReplicatedLinear",
         "RowParallelLinear",
     ):
-        monkeypatch.setattr(kimi_attention, name, FakeLinear)
+        monkeypatch.setattr(kda_attention, name, FakeLinear)
     monkeypatch.setattr(
-        kimi_attention, "get_tensor_model_parallel_world_size", lambda: 1
+        kda_attention, "get_tensor_model_parallel_world_size", lambda: 1
     )
-    monkeypatch.setattr(kimi_attention, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(kda_attention, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(
-        kimi_attention,
+        kda_attention,
         "build_kimi_dispatched_kda_op",
         lambda *a, **k: lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
-        kimi_attention,
+        kda_attention,
         "build_kimi_pooled_kda_op",
         lambda *a, **k: lambda *args, **kwargs: None,
     )
     # The checkpoint-window ops above; tests of the deferred commit opt in.
     monkeypatch.setattr(
-        kimi_attention, "supports_deferred_spec_commit", lambda vllm_config: False
+        kda_attention, "supports_deferred_spec_commit", lambda vllm_config: False
     )
 
 
@@ -1060,9 +986,9 @@ def test_kda_defers_spec_commit_on_the_unified_pool(
             del eps
             self.weight = nn.Parameter(torch.ones(hidden_size))
 
-    monkeypatch.setattr(kimi_attention, "RMSNorm", FakeNorm)
+    monkeypatch.setattr(kda_attention, "RMSNorm", FakeNorm)
     monkeypatch.setattr(
-        kimi_attention,
+        kda_attention,
         "supports_deferred_spec_commit",
         lambda vllm_config: pool_streams_directly,
     )
@@ -1073,7 +999,7 @@ def test_kda_defers_spec_commit_on_the_unified_pool(
         return (lambda *args: None), (lambda *args: None)
 
     monkeypatch.setattr(
-        kimi_attention, "build_pooled_kda_verify_commit_ops", build_verify_commit
+        kda_attention, "build_pooled_kda_verify_commit_ops", build_verify_commit
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16),
@@ -1126,7 +1052,7 @@ def test_kda_construction_wires_projections_and_state(
         )
 
     assert layer.num_heads == 2
-    assert layer.head_dim == 4
+    assert layer.head_k_dim == layer.head_v_dim == 4
     assert layer.fused_fa_ga_proj is not None
     assert layer.f_a_proj is None
     assert layer.g_proj is None
@@ -1200,7 +1126,7 @@ def test_kda_construction_passes_speculative_window_to_op(
         received.update(kwargs)
         return lambda *args, **kwargs: None
 
-    monkeypatch.setattr(kimi_attention, "build_kimi_dispatched_kda_op", build_op)
+    monkeypatch.setattr(kda_attention, "build_kimi_dispatched_kda_op", build_op)
     with set_current_vllm_config(vllm_config):
         layer = kimi_attention.KimiDeltaAttention(
             config, vllm_config, prefix="model.layers.0.kda"
@@ -1231,7 +1157,7 @@ def test_kda_construction_rejects_heads_not_divisible_by_tp(
     """KDA heads are split evenly across tensor-parallel ranks, so 2 heads
     cannot be spread over 3 ranks."""
     monkeypatch.setattr(
-        kimi_attention, "get_tensor_model_parallel_world_size", lambda: 3
+        kda_attention, "get_tensor_model_parallel_world_size", lambda: 3
     )
     config = _kda_config(num_heads=2)
     fake_vllm_config = SimpleNamespace(speculative_config=None)
@@ -1290,15 +1216,14 @@ def _make_bare_kda_layer(use_full_rank_gate: bool = False):
     layer = KimiDeltaAttention.__new__(KimiDeltaAttention)
     nn.Module.__init__(layer)
     layer.fused_qkvb_proj = _Projection(14)
-    layer.local_projection_size = 4
-    layer.conv_size, layer.num_heads, layer.head_dim = 3, 2, 2
+    _set_kda_dims(layer, conv_size=3, num_heads=2, head_dim=2)
     layer.f_b_proj = _Projection(4)
     layer.o_proj = _IdentityProjection()
     layer.q_conv1d = _ConvWeight()
     layer.k_conv1d = _ConvWeight()
     layer.v_conv1d = _ConvWeight()
     layer.use_full_rank_gate = use_full_rank_gate
-    KimiDeltaAttention.process_weights_after_loading(layer, act_dtype=torch.bfloat16)
+    KimiDeltaAttention.process_weights_after_loading(layer)
     layer.o_norm = SimpleNamespace(weight=torch.ones(2))
     layer.A_log = nn.Parameter(torch.zeros(2))
     layer.dt_bias = nn.Parameter(torch.zeros(4))
@@ -1398,7 +1323,7 @@ def test_metadata_returns_none_without_a_forward_context(
     layer = KimiDeltaAttention.__new__(KimiDeltaAttention)
     nn.Module.__init__(layer)
     layer.prefix = "p"
-    monkeypatch.setattr(kimi_attention, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(kda_attention, "is_forward_context_available", lambda: False)
 
     assert layer._metadata() is None
 
@@ -1411,9 +1336,9 @@ def test_metadata_returns_none_for_a_non_dict_attn_metadata(
     layer = KimiDeltaAttention.__new__(KimiDeltaAttention)
     nn.Module.__init__(layer)
     layer.prefix = "p"
-    monkeypatch.setattr(kimi_attention, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(kda_attention, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(
-        kimi_attention,
+        kda_attention,
         "get_forward_context",
         lambda: SimpleNamespace(attn_metadata="not-a-dict"),
     )
@@ -1429,9 +1354,9 @@ def test_metadata_rejects_wrong_layer_metadata_type(
     layer = KimiDeltaAttention.__new__(KimiDeltaAttention)
     nn.Module.__init__(layer)
     layer.prefix = "p"
-    monkeypatch.setattr(kimi_attention, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(kda_attention, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(
-        kimi_attention,
+        kda_attention,
         "get_forward_context",
         lambda: SimpleNamespace(attn_metadata={"p": "wrong-type"}),
     )
@@ -1447,7 +1372,7 @@ def test_core_attention_pooled_rejects_pcp_streaming(
     streaming metadata and says so up front."""
     layer = _make_bare_kda_layer()
     monkeypatch.setattr(
-        kimi_attention, "is_pcp_streaming_attention_metadata", lambda md: True
+        kda_attention, "is_pcp_streaming_attention_metadata", lambda md: True
     )
     metadata = SimpleNamespace(mamba_slot_read_offsets=None)
 
@@ -1461,7 +1386,7 @@ def test_core_attention_pooled_forwards_speculative_verify_metadata(
     """Pooled verify forwards accepted-state offsets and noncontiguous checkpoints."""
     layer = _make_bare_kda_layer()
     monkeypatch.setattr(
-        kimi_attention, "is_pcp_streaming_attention_metadata", lambda md: False
+        kda_attention, "is_pcp_streaming_attention_metadata", lambda md: False
     )
     metadata = SimpleNamespace(
         query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
@@ -1523,7 +1448,7 @@ def test_core_attention_pooled_dispatches_to_verify_op_when_deferring(
     layer.verify_cache_gate = torch.zeros(8, 4)
     layer.verify_cache_beta = torch.zeros(8, 2)
     monkeypatch.setattr(
-        kimi_attention, "is_pcp_streaming_attention_metadata", lambda md: False
+        kda_attention, "is_pcp_streaming_attention_metadata", lambda md: False
     )
     mixed_qkv = torch.zeros(6, 12)
     raw_gate = torch.zeros(6, 4)
@@ -1538,13 +1463,18 @@ def test_core_attention_pooled_dispatches_to_verify_op_when_deferring(
         return expected_output
 
     layer.pooled_kda_verify_op = pooled_kda_verify_op
-    req_dist = torch.tensor([1, 1, 1], dtype=torch.int32)
+    # Verify steps have request_distribution=[0, 0, N] (no 1-token decodes)
+    # while mamba_request_distribution=[N, N, N] counts the W-token verify
+    # windows. The verify op must receive mamba_request_distribution so GDN v3
+    # stays on the batched StateWrite.NONE path instead of PER_SEQ StateWrite.ALL.
+    req_dist = torch.tensor([0, 0, 1], dtype=torch.int32)
+    mamba_dist = torch.tensor([1, 1, 1], dtype=torch.int32)
     metadata = SimpleNamespace(
         query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
         mamba_state_indices=torch.tensor([1], dtype=torch.int32),
         seq_lens=torch.tensor([12], dtype=torch.int32),
         request_distribution=req_dist,
-        mamba_request_distribution=None,
+        mamba_request_distribution=mamba_dist,
         mamba_slot_read_offsets=None,
         mamba_ckpt_indices=None,
     )
@@ -1566,13 +1496,29 @@ def test_core_attention_pooled_dispatches_to_verify_op_when_deferring(
         metadata.query_start_loc,
         metadata.mamba_state_indices,
         metadata.seq_lens,
-        req_dist,
+        mamba_dist,
         layer.verify_cache_qkv,
         layer.verify_cache_gate,
         layer.verify_cache_beta,
     )
     assert len(calls[0]) == len(expected_args)
     assert all(actual is expected for actual, expected in zip(calls[0], expected_args))
+
+    # When mamba_request_distribution is absent, fall back to request_distribution.
+    metadata_fallback = SimpleNamespace(
+        query_start_loc=metadata.query_start_loc,
+        mamba_state_indices=metadata.mamba_state_indices,
+        seq_lens=metadata.seq_lens,
+        request_distribution=req_dist,
+        mamba_request_distribution=None,
+        mamba_slot_read_offsets=None,
+        mamba_ckpt_indices=None,
+    )
+    layer._core_attention_pooled(
+        mixed_qkv, raw_gate, beta, output_gate, pool, metadata_fallback
+    )
+    assert len(calls) == 2
+    assert calls[1][12] is req_dist
 
 
 def test_core_attention_pooled_requires_state_indices(
@@ -1582,7 +1528,7 @@ def test_core_attention_pooled_requires_state_indices(
     metadata without them is an error, not a silent no-op."""
     layer = _make_bare_kda_layer()
     monkeypatch.setattr(
-        kimi_attention, "is_pcp_streaming_attention_metadata", lambda md: False
+        kda_attention, "is_pcp_streaming_attention_metadata", lambda md: False
     )
     metadata = SimpleNamespace(mamba_slot_read_offsets=None, mamba_state_indices=None)
 
@@ -1639,9 +1585,6 @@ def test_kda_custom_ops_compile_as_one_full_graph(
     layer.fused_fa_ga_proj = _Projection(4)
     layer.f_a_proj = None
     layer.g_proj = None
-    layer.local_projection_size = 4
-    layer.num_heads = 2
-    layer.head_dim = 2
     layer.f_b_proj = _Projection(4)
     layer.g_b_proj = _Projection(4)
     layer.o_proj = _IdentityProjection()
@@ -1649,9 +1592,9 @@ def test_kda_custom_ops_compile_as_one_full_graph(
     layer.k_conv1d = _ConvWeight()
     layer.v_conv1d = _ConvWeight()
     # The ops take the fused conv weight, built once at load time.
-    layer.conv_size, layer.num_heads, layer.head_dim = 3, 2, 2
+    _set_kda_dims(layer, conv_size=3, num_heads=2, head_dim=2)
     layer.use_full_rank_gate = False
-    KimiDeltaAttention.process_weights_after_loading(layer, act_dtype=torch.bfloat16)
+    KimiDeltaAttention.process_weights_after_loading(layer)
     layer.o_norm = SimpleNamespace(weight=torch.ones(2))
     layer.A_log = nn.Parameter(torch.zeros(2))
     layer.dt_bias = nn.Parameter(torch.zeros(4))
@@ -1691,8 +1634,7 @@ def test_kda_custom_ops_compile_as_one_full_graph(
 def test_kda_state_shapes_use_the_fused_kernel_conv_layout() -> None:
     """Both declaration sites hand vLLM the conv cache as (taps, 1, 3*H*D)."""
     layer = KimiDeltaAttention.__new__(KimiDeltaAttention)
-    layer.conv_size, layer.num_heads, layer.head_dim = 4, 3, 128
-    layer.local_projection_size = layer.num_heads * layer.head_dim
+    _set_kda_dims(layer, conv_size=4, num_heads=3, head_dim=128)
     conv_shape, recurrent_shape = layer.get_state_shape()
     assert conv_shape == (3, 1, 1152)
     assert recurrent_shape == (3, 128, 128)
@@ -1754,7 +1696,9 @@ def test_attention_residual_matches_reference(num_blocks: int) -> None:
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
 
 
-def _attention_residual_stub(hidden: int, eps: float) -> AttentionResidual:
+def _attention_residual_stub(
+    hidden: int, eps: float, fold: bool = True
+) -> AttentionResidual:
     # Same stubbing as test_attention_residual_matches_reference: the fold
     # only reads the two weights.
     module = AttentionResidual.__new__(AttentionResidual)
@@ -1766,8 +1710,27 @@ def _attention_residual_stub(hidden: int, eps: float) -> AttentionResidual:
     module.proj = SimpleNamespace(
         weight=nn.Parameter(torch.randn(1, hidden, dtype=torch.bfloat16) * 0.1)
     )
-    module.process_weights_after_loading()
+    if fold:
+        module.process_weights_after_loading()
     return module
+
+
+def test_vllm_post_load_pass_folds_nested_attention_residual() -> None:
+    """vLLM runs every module's own post-load hook, so the Kimi model hook no
+    longer folds its AttentionResidual layers itself."""
+    torch.manual_seed(0)
+    residual = _attention_residual_stub(hidden=64, eps=1e-5, fold=False)
+    layer = nn.Module()
+    layer.attn_res = residual
+    model = nn.Module()
+    model.layers = nn.ModuleList([layer])
+
+    finalize_model_weights(model)
+
+    torch.testing.assert_close(
+        residual.folded_weight,
+        residual.norm.weight.float() * residual.proj.weight[0].float(),
+    )
 
 
 def test_attention_residual_single_token_matches_batched_rows() -> None:
@@ -1840,11 +1803,11 @@ def test_latent_moe_norm_follows_the_config_flag(
         def __init__(self, *args, **kwargs) -> None:
             super().__init__()
 
-    monkeypatch.setattr(kimi_moe, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(kimi_moe, "GateLinear", Fake)
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(latent_moe, "GateLinear", Fake)
     monkeypatch.setattr(kimi_moe, "KimiMLP", Fake)
-    monkeypatch.setattr(kimi_moe, "make_latent_projection", Fake)
-    monkeypatch.setattr(kimi_moe, "FusedMoEFactory", lambda **kwargs: Fake())
+    monkeypatch.setattr(latent_moe, "make_latent_projection", Fake)
+    monkeypatch.setattr(latent_moe, "FusedMoEFactory", lambda **kwargs: Fake())
     norm_args: list[tuple] = []
 
     class FakeNorm(nn.Module):
@@ -1852,7 +1815,7 @@ def test_latent_moe_norm_follows_the_config_flag(
             super().__init__()
             norm_args.append(args)
 
-    monkeypatch.setattr(kimi_moe, "RMSNorm", FakeNorm)
+    monkeypatch.setattr(latent_moe, "RMSNorm", FakeNorm)
     config = KimiLinearConfig(
         hidden_size=16,
         num_experts=4,
@@ -1924,12 +1887,13 @@ def test_kimi_model_wires_declared_optional_features(
 @pytest.mark.parametrize("transposed", [False, True])
 def test_dummy_router_is_fixed_random_and_layer_specific(monkeypatch, transposed):
     config = SimpleNamespace(load_config=SimpleNamespace(load_format="dummy"))
-    monkeypatch.setattr(kimi_moe, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(latent_moe, "get_current_vllm_config_or_none", lambda: config)
     module = kimi_moe.KimiMoE.__new__(kimi_moe.KimiMoE)
     nn.Module.__init__(module)
     module.prefix = "model.layers.1.block_sparse_moe"
     module.gate = nn.Module()
     module.gate.input_size = 128
+    module.use_score_correction_bias = True
     module.gate.e_score_correction_bias = nn.Parameter(torch.zeros(896))
     shape = (128, 896) if transposed else (896, 128)
     module.gate.weight = nn.Parameter(torch.zeros(shape))
@@ -2176,6 +2140,48 @@ def test_sp_moe_reduces_latent_before_norm_and_up_projection(monkeypatch, gather
     assert all(entry[1][-1] == 2 for entry in calls)
 
 
+@pytest.mark.parametrize("sharded_proj", ["down", "up"])
+def test_sp_moe_rejects_column_sharded_latent_projections(
+    monkeypatch: pytest.MonkeyPatch, sharded_proj: str
+) -> None:
+    import vllm.model_executor.parameter as parameter_module
+
+    from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import (
+        IntraChipColumnParallelLinear,
+    )
+
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    group = SimpleNamespace(
+        rank_in_group=0,
+        world_size=2,
+        all_gather=lambda t, dim=-1: torch.cat((t, t), dim=dim),
+    )
+    sharded = IntraChipColumnParallelLinear(
+        4, 4, bias=False, quant_config=None, prefix="proj", group=group
+    )
+    replicated = nn.Identity()
+
+    model = kimi_moe.KimiMoE.__new__(kimi_moe.KimiMoE)
+    nn.Module.__init__(model)
+    model.prefill_group = SimpleNamespace()
+    model.routed_expert_down_proj = sharded if sharded_proj == "down" else replicated
+    model.routed_expert_up_proj = sharded if sharded_proj == "up" else replicated
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Column-sharded latent MoE projections "
+            r"\(TPU_LATENT_PROJ_TP / TPU_LATENT_PROJ_INTRA_CHIP_TP\) "
+            r"require replicated token inputs and are incompatible with "
+            r"sequence-parallel MoE \(TPU_K3_SP_PREFILL\)\."
+        ),
+    ):
+        model._forward_expert_parallel(torch.ones(1, 4), True)
+
+
 def test_sp_prefill_trace_accepts_dynamic_token_dimension():
     from vllm_torchtpu.models.vllm.kimi_k3.collective_ops import FusedPrefillCollectives
     from vllm_torchtpu.models.vllm.kimi_k3.model import KimiModel
@@ -2280,9 +2286,7 @@ def test_kda_prefill_packing_preserves_projection_and_reload(num_heads: int):
     layer.prefix = "layers.0.self_attn"
     layer.use_full_rank_gate = True
     layer.hidden_size = hidden_size
-    layer.num_heads = num_heads
-    layer.head_dim = head_dim
-    layer.local_projection_size = local_proj
+    _set_kda_dims(layer, conv_size=4, num_heads=num_heads, head_dim=head_dim)
     generator = torch.Generator().manual_seed(19 + num_heads)
     widths = {
         "fused_qkvb_proj": qkv_cols + num_heads,
@@ -2386,10 +2390,7 @@ def test_kda_packed_projection_forward_matches_unpacked(
         nn.Module.__init__(layer)
         layer.prefix = "layers.0.self_attn"
         layer.hidden_size = hidden_size
-        layer.num_heads = num_heads
-        layer.head_dim = head_dim
-        layer.local_projection_size = local_proj
-        layer.conv_size = 4
+        _set_kda_dims(layer, conv_size=4, num_heads=num_heads, head_dim=head_dim)
         layer.use_full_rank_gate = True
         layer.prefill_group = None
         layer.fused_qkvb_proj = _FlippedLinear(w_qkvb)
@@ -2414,7 +2415,7 @@ def test_kda_packed_projection_forward_matches_unpacked(
         layer.dt_bias = nn.Parameter(torch.zeros(local_proj, dtype=torch.float32))
         layer.packed_prefill_weight = None
         if pack:
-            layer.process_weights_after_loading(act_dtype=torch.bfloat16)
+            layer.process_weights_after_loading()
             assert layer.packed_prefill_weight is not None
         else:
             layer.conv_weight_fused = torch.ones(
@@ -2462,9 +2463,7 @@ def test_kda_packing_warns_and_falls_back_on_unflipped_weights(
     layer.prefix = "layers.3.self_attn"
     layer.use_full_rank_gate = True
     layer.hidden_size = 256
-    layer.num_heads = 6
-    layer.head_dim = 128
-    layer.local_projection_size = 768
+    _set_kda_dims(layer, conv_size=4, num_heads=6, head_dim=128)
     for name, width in (
         ("fused_qkvb_proj", 2310),
         ("g_proj", 768),
@@ -2590,7 +2589,7 @@ def test_packed_kda_keeps_parameter_abi_across_token_buckets(monkeypatch):
     nn.Module.__init__(layer)
     layer.prefill_group = group
     layer.use_full_rank_gate = True
-    layer.num_heads, layer.head_dim, layer.local_projection_size = 3, 128, 384
+    _set_kda_dims(layer, conv_size=4, num_heads=3, head_dim=128)
     layer.register_buffer(
         "packed_prefill_weight", torch.empty(7168, 1792, dtype=torch.bfloat16)
     )
@@ -2958,6 +2957,63 @@ def test_kimi_vision_qkv_materialization_is_skipped_while_compiling(
     qkv = SimpleNamespace(device=SimpleNamespace(type="tpu"))
 
     assert kimi_vit._materialize_vision_qkv(None, (), (qkv, None)) is None
+
+
+@pytest.mark.parametrize(("height", "width"), [(4, 4), (6, 8)])
+def test_kimi_vision_pos_embeds_hook_matches_upstream_and_leaves_replay_alone(
+    monkeypatch, height: int, width: int
+) -> None:
+    """The tower's pre-hook passes the patch embedding its position table as
+    `pos_embeds`: eagerly the result is upstream's, with the grid passed by
+    position or by keyword, the table added is the one `_materialized`
+    returns, and encoder replay's own `pos_embeds` pass through untouched,
+    also under the fullgraph compile replay uses. 6x8 resizes the 4x4 table to
+    a rectangle."""
+    from vllm.model_executor.models.kimi_k25_vit import MoonVision3dPatchEmbed
+
+    from vllm_torchtpu.models.vllm.kimi_k3 import kimi_vit
+
+    # CPU CI has no TPU device registered with PyTorch, and this test has no
+    # model_config for the platform's normalization.
+    monkeypatch.setattr(current_platform, "device_name", "cpu")
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    monkeypatch.setattr(current_platform, "check_and_update_config", lambda _: None)
+    with set_current_vllm_config(VllmConfig()):
+        patch_embed = MoonVision3dPatchEmbed(
+            out_dim=8, patch_size=2, pos_emb_height=4, pos_emb_width=4, pos_emb_time=1
+        )
+    gen = torch.Generator().manual_seed(0)
+    for param in patch_embed.parameters():
+        param.data.normal_(generator=gen)
+    pixels = torch.randn(height * width, 3, 2, 2, generator=gen)
+    grid = [[1, height, width]]
+    expected = patch_embed(pixels, grid)
+    table = patch_embed.pos_emb.get_pos_embeds(grid)
+    expected_shifted = patch_embed(pixels, None, pos_embeds=table + 1)
+    patch_embed.register_forward_pre_hook(
+        kimi_vit._materialize_pos_embeds, with_kwargs=True
+    )
+
+    torch.testing.assert_close(patch_embed(pixels, grid), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        patch_embed(pixels, grid_thws=grid), expected, rtol=0, atol=0
+    )
+    monkeypatch.setattr(kimi_vit, "_materialized", lambda tensor: tensor + 1)
+    torch.testing.assert_close(
+        patch_embed(pixels, grid), expected_shifted, rtol=0, atol=0
+    )
+
+    def fail(*args, **kwargs):
+        raise AssertionError("encoder replay rebuilt the position table")
+
+    monkeypatch.setattr(kimi_vit, "_materialized", fail)
+    monkeypatch.setattr(patch_embed.pos_emb, "get_pos_embeds", fail)
+    replay = torch.compile(
+        lambda x, pos_embeds: patch_embed(x, None, pos_embeds=pos_embeds),
+        backend="eager",
+        fullgraph=True,
+    )
+    torch.testing.assert_close(replay(pixels, table), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -3343,6 +3399,85 @@ def test_kimi_k3_collective_ops_preserve_fake_tensor_shapes(
             assert out_tensor.shape[1] == width
 
 
+# The test below runs on the chip in a spawned child, and spawns_tpu_workers
+# runs it before tests that hold the chip in-process. A TPU compiler abort in
+# the child then fails the test instead of killing pytest.
+
+
+def _run_vision_tower_eagerly(height: int, width: int) -> None:
+    import portpicker
+    from vllm.distributed import (
+        ensure_model_parallel_initialized,
+        init_distributed_environment,
+    )
+    from vllm.transformers_utils.configs.kimi_k3 import KimiK3VisionConfig
+
+    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu.models.vllm.kimi_k3.kimi_vit import (
+        KimiK3MoonViT3dPretrainedModel,
+    )
+
+    # A worker's setup: DEFER_AND_FUSE eager mode and the TPU vision attention.
+    patch_registry.apply("worker_init")
+    init_distributed_environment(
+        world_size=1,
+        rank=0,
+        local_rank=0,
+        distributed_init_method=f"tcp://127.0.0.1:{portpicker.pick_unused_port()}",
+        backend="gloo",
+    )
+    gen = torch.Generator().manual_seed(0)
+    with set_current_vllm_config(VllmConfig()):
+        ensure_model_parallel_initialized(1, 1)
+        # The checkpoint's vision config, with one encoder layer.
+        tower = KimiK3MoonViT3dPretrainedModel(
+            KimiK3VisionConfig(vt_num_hidden_layers=1)
+        )
+        for param in tower.parameters():
+            param.data.normal_(0.0, 0.02, generator=gen)
+        # Well above the projection's scale, so a wrong or missing position
+        # table fails the comparison with the CPU reference.
+        tower.patch_embed.pos_emb.weight.data.normal_(0.0, 1.0, generator=gen)
+        tower = tower.to(dtype=torch.bfloat16)
+        reference = copy.deepcopy(tower.patch_embed).float()
+        tower = tower.to(device="tpu")
+        patch_embeds = []
+        tower.patch_embed.register_forward_hook(
+            lambda module, args, output: patch_embeds.append(output)
+        )
+        pixels = torch.randn(height * width, 3, 14, 14, generator=gen).to(
+            torch.bfloat16
+        )
+        grid = torch.tensor([[1, height, width]])
+        with torch.inference_mode():
+            (merged,) = tower(pixels.to("tpu"), grid)
+            got = merged.float().cpu()
+            got_patch_embed = patch_embeds[0].float().cpu()
+            # forward() skips the module's hooks, so the reference is
+            # upstream's patch embedding without the hook under test.
+            expected_patch_embed = reference.forward(pixels.float(), grid.tolist())
+    assert got.shape == (height * width // 4, 4, 1024)
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(
+        got_patch_embed, expected_patch_embed, atol=5e-2, rtol=2e-2
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+@pytest.mark.parametrize(("height", "width"), [(162, 104), (306, 216)])
+def test_vision_tower_runs_eagerly_on_grids_that_aborted_the_compiler(
+    height: int, width: int
+) -> None:
+    """Eagerly (DEFER_AND_FUSE), the bilinear resize of the position table
+    fused with the patch projection made the TPU compiler abort ("split of a
+    padded window dim is not supported") on these grids; the tower now gives
+    the table a device program of its own."""
+    run_in_isolated_process(
+        partial(_run_vision_tower_eagerly, height, width), timeout=300
+    )
+
+
 def test_mla_deepseek_yarn_applies_mscale_squared(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3434,139 +3569,6 @@ def test_mla_deepseek_yarn_applies_mscale_squared(
     hidden = torch.ones(2, 256, dtype=torch.float32)
     out = attn(torch.arange(2), hidden)
     torch.testing.assert_close(out, hidden * expected_scale)
-
-
-def test_moe_gate_correction_bias_is_float32(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Routing e_score_correction_bias stays float32 under a bf16 default dtype."""
-
-    class Fake(nn.Module):
-        def __init__(self, *args, **kwargs) -> None:
-            super().__init__()
-
-    class FakeGate(nn.Module):
-        def __init__(self, input_size: int, output_size: int, **kwargs) -> None:
-            super().__init__()
-            del input_size, kwargs
-            self.output_size = output_size
-
-        def forward(
-            self, hidden_states: torch.Tensor
-        ) -> tuple[torch.Tensor, torch.Tensor | None]:
-            return (
-                torch.zeros(
-                    hidden_states.shape[0], self.output_size, dtype=torch.float32
-                ),
-                None,
-            )
-
-    class FakeExperts(nn.Module):
-        def __init__(self, **kwargs) -> None:
-            super().__init__()
-            self.correction_bias = kwargs["e_score_correction_bias"]
-
-        def forward(
-            self, *, hidden_states: torch.Tensor, router_logits: torch.Tensor
-        ) -> torch.Tensor:
-            scores = torch.sigmoid(router_logits) + self.correction_bias
-            top_expert = scores.argmax(dim=-1, keepdim=True).to(hidden_states.dtype)
-            return top_expert.expand_as(hidden_states)
-
-    monkeypatch.setattr(kimi_moe, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(kimi_moe, "GateLinear", FakeGate)
-    monkeypatch.setattr(kimi_moe, "KimiMLP", Fake)
-    monkeypatch.setattr(kimi_moe, "make_latent_projection", Fake)
-    monkeypatch.setattr(
-        kimi_moe, "FusedMoEFactory", lambda **kwargs: FakeExperts(**kwargs)
-    )
-    monkeypatch.setattr(kimi_moe, "RMSNorm", Fake)
-    config = KimiLinearConfig(
-        hidden_size=16,
-        num_experts=8,
-        num_experts_per_token=2,
-        moe_intermediate_size=32,
-        routed_expert_hidden_size=8,
-        latent_moe_use_norm=False,
-    )
-    prev_dtype = torch.get_default_dtype()
-    torch.set_default_dtype(torch.bfloat16)
-    try:
-        layer = kimi_moe.KimiMoE(config, quant_config=None, prefix="moe")
-    finally:
-        torch.set_default_dtype(prev_dtype)
-
-    assert layer.gate.e_score_correction_bias.dtype == torch.float32
-    assert layer.gate.e_score_correction_bias.shape == (8,)
-
-    # 1.0 + 1e-4 collapses to 1.0 in bf16 (tying expert 0), so forward routing
-    # selects expert 1 only when e_score_correction_bias stays fp32.
-    with torch.no_grad():
-        layer.gate.e_score_correction_bias.copy_(
-            torch.tensor([1.0, 1.0 + 1e-4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        )
-    out = layer(torch.ones(2, 16, dtype=torch.bfloat16))
-    assert out[:, 0].tolist() == [1.0, 1.0]
-
-
-def test_kda_layer_conforms_to_the_spec_state_commit_protocol() -> None:
-    from vllm_torchtpu.runner.tpu_runner import SpecStateCommitLayer
-
-    layer = KimiDeltaAttention.__new__(KimiDeltaAttention)
-    nn.Module.__init__(layer)
-    layer.prefix = "model.layers.0.self_attn"
-    layer.num_spec_tokens = 7
-    layer.defers_spec_state_commit = True
-
-    assert isinstance(layer, SpecStateCommitLayer)
-
-
-def test_kda_commit_spec_forwards_operands_and_requires_singleton_pool() -> None:
-    layer = _make_bare_kda_layer()
-    layer.defers_spec_state_commit = True
-    layer.verify_cache_qkv = torch.zeros(8, 12)
-    layer.verify_cache_gate = torch.zeros(8, 4)
-    layer.verify_cache_beta = torch.zeros(8, 2)
-    calls = []
-    layer.pooled_kda_commit_op = lambda *args: calls.append(args)
-
-    query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
-    state_indices = torch.tensor([1], dtype=torch.int32)
-    seq_lens = torch.tensor([10], dtype=torch.int32)
-    window_distribution = torch.tensor([1, 1, 1], dtype=torch.int32)
-    accepted_lens = torch.tensor([3], dtype=torch.int32)
-
-    pool = torch.empty(4, 2, 1, 1)
-    layer.kv_cache = [pool]
-    layer.commit_spec(
-        query_start_loc, state_indices, seq_lens, window_distribution, accepted_lens
-    )
-    assert len(calls) == 1
-    expected_args = (
-        pool,
-        layer.verify_cache_qkv,
-        layer.verify_cache_gate,
-        layer.verify_cache_beta,
-        layer.conv_weight_fused,
-        layer.A_log,
-        layer.dt_bias,
-        query_start_loc,
-        state_indices,
-        seq_lens,
-        window_distribution,
-        accepted_lens,
-    )
-    assert len(calls[0]) == len(expected_args)
-    assert all(actual is expected for actual, expected in zip(calls[0], expected_args))
-
-    for bad_cache in (None, [pool, pool]):
-        layer.kv_cache = bad_cache
-        with pytest.raises(NotImplementedError, match="unified KV pool"):
-            layer.commit_spec(
-                query_start_loc,
-                state_indices,
-                seq_lens,
-                window_distribution,
-                accepted_lens,
-            )
 
 
 def test_pack_dispatch_metadata_signed_16_bit_range() -> None:
@@ -3894,7 +3896,7 @@ def _ep_overlap_lifecycle_layer(
 ) -> kimi_moe.KimiMoE:
     from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 
-    from vllm_torchtpu.models.vllm.kimi_k3.layers import SituAndMul
+    from vllm_torchtpu.layers.adapter.gated_mlp import SituAndMul
 
     hidden_size, latent_dim = full_w_down.shape
     shared_inter = full_w_sdown.shape[0]
@@ -4071,7 +4073,7 @@ def test_kimi_moe_pack_ep_overlap_weights_and_forward_matches_unfused_reference(
         partials.append(layer.forward(hidden))
 
     summed = partials[0] + partials[1]
-    from vllm_torchtpu.models.vllm.kimi_k3.layers import SituAndMul
+    from vllm_torchtpu.layers.adapter.gated_mlp import SituAndMul
 
     ref_shared = SituAndMul(4.0, 25.0)(hidden @ full_w_sgu.t()) @ full_w_sdown
     ref_routed = routed_normed_full @ full_w_up
@@ -4161,20 +4163,21 @@ def test_kimi_moe_ep_overlap_arms_routed_experts_dp_gather_and_respects_fp32_par
             super().__init__()
             del args, kwargs
 
-    monkeypatch.setattr(kimi_moe, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(kimi_moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
     monkeypatch.setattr(kimi_moe, "get_pcp_world_size", lambda: 1)
     monkeypatch.setattr(kimi_moe, "hierarchical_split_or_none", lambda: None)
+    monkeypatch.setattr(latent_moe, "hierarchical_split_or_none", lambda: None)
     monkeypatch.setattr(kimi_moe, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
     monkeypatch.setattr(kimi_moe.envs, "TPU_K3_SP_PREFILL", False)
     monkeypatch.setattr(kimi_moe.envs, "MOE_REQUANTIZE_BLOCK_SIZE", None)
-    monkeypatch.setattr(kimi_moe, "GateLinear", FakeStub)
+    monkeypatch.setattr(latent_moe, "GateLinear", FakeStub)
     monkeypatch.setattr(kimi_moe, "KimiMLP", FakeStub)
-    monkeypatch.setattr(kimi_moe, "RMSNorm", FakeStub)
+    monkeypatch.setattr(latent_moe, "RMSNorm", FakeStub)
     monkeypatch.setattr(
-        kimi_moe, "make_latent_projection", lambda *_a, **_kw: FakeProj()
+        latent_moe, "make_latent_projection", lambda *_a, **_kw: FakeProj()
     )
-    monkeypatch.setattr(kimi_moe, "FusedMoEFactory", lambda **kw: FakeMoERunner(**kw))
+    monkeypatch.setattr(latent_moe, "FusedMoEFactory", lambda **kw: FakeMoERunner(**kw))
 
     cfg = KimiLinearConfig(
         hidden_size=16,
@@ -4198,6 +4201,9 @@ def test_kimi_moe_ep_overlap_arms_routed_experts_dp_gather_and_respects_fp32_par
         kimi_moe, "get_current_vllm_config_or_none", lambda: vllm_cfg_default
     )
     monkeypatch.setattr(
+        latent_moe, "get_current_vllm_config_or_none", lambda: vllm_cfg_default
+    )
+    monkeypatch.setattr(
         "vllm_torchtpu.layers.adapter.fused_moe.get_current_vllm_config_or_none",
         lambda: vllm_cfg_default,
     )
@@ -4213,6 +4219,9 @@ def test_kimi_moe_ep_overlap_arms_routed_experts_dp_gather_and_respects_fp32_par
     )
     monkeypatch.setattr(
         kimi_moe, "get_current_vllm_config_or_none", lambda: vllm_cfg_fp32
+    )
+    monkeypatch.setattr(
+        latent_moe, "get_current_vllm_config_or_none", lambda: vllm_cfg_fp32
     )
     monkeypatch.setattr(
         "vllm_torchtpu.layers.adapter.fused_moe.get_current_vllm_config_or_none",
@@ -4239,3 +4248,128 @@ def test_kimi_moe_ep_overlap_arms_routed_experts_dp_gather_and_respects_fp32_par
     )
     lifecycle.process_weights_after_loading()
     assert ep_ids_calls == [True]
+
+
+@pytest.mark.parametrize("latent_proj_tp", [False, True])
+def test_kimi_moe_ep_overlap_requires_tpu_latent_proj_tp_opt_in(
+    monkeypatch: pytest.MonkeyPatch, latent_proj_tp: bool
+) -> None:
+    """EP-overlap requires TP-sharded latent projections via TPU_LATENT_PROJ_TP=1."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.layers.adapter import latent_proj_intra_chip as latent_proj
+
+    class FakeQuantMethod(kimi_moe.VllmCompressedTensorsW4ANMxfp4MoEMethod):
+        def __init__(self) -> None:
+            self._tpu_activation_str = None
+            self._tpu_topk_weights_float32 = False
+
+    class FakeMoERunner(nn.Module):
+        def __init__(self, **_kwargs: object) -> None:
+            super().__init__()
+            qm = FakeQuantMethod()
+            self.moe_config = SimpleNamespace(
+                experts_per_token=2,
+                activation_situ_beta=4.0,
+                activation_situ_linear_beta=25.0,
+            )
+            self.routed_experts = SimpleNamespace(
+                quant_method=qm,
+                activation="situ",
+                moe_config=self.moe_config,
+                w13_weight_packed=torch.zeros((2, 512, 256), dtype=torch.uint8),
+                w2_weight_packed=torch.zeros((2, 512, 256), dtype=torch.uint8),
+            )
+
+    class FakeStub(nn.Module):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__()
+            del args, kwargs
+
+    class FakeTPProj(kimi_moe.IntraChipColumnParallelLinear):
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            nn.Module.__init__(self)
+            self.tp_size = 2
+
+    tp_group = SimpleNamespace(world_size=2, rank_in_group=0)
+    monkeypatch.setattr(latent_proj.envs, "TPU_LATENT_PROJ_TP", latent_proj_tp)
+    monkeypatch.setattr(latent_proj.envs, "TPU_LATENT_PROJ_INTRA_CHIP_TP", False)
+    monkeypatch.setattr(latent_proj, "_multi_rank_tp_group", lambda: tp_group)
+    monkeypatch.setattr(latent_proj, "IntraChipColumnParallelLinear", FakeTPProj)
+    monkeypatch.setattr(latent_proj, "ReplicatedLinear", FakeStub)
+
+    vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_expert_parallel=True),
+        load_config=SimpleNamespace(load_format="safetensors"),
+        speculative_config=None,
+        additional_config={},
+    )
+    monkeypatch.setattr(kimi_moe, "get_current_vllm_config_or_none", lambda: vllm_cfg)
+    monkeypatch.setattr(latent_moe, "get_current_vllm_config_or_none", lambda: vllm_cfg)
+    monkeypatch.setattr(latent_moe, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(kimi_moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(kimi_moe, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setattr(kimi_moe, "hierarchical_split_or_none", lambda: None)
+    monkeypatch.setattr(latent_moe, "hierarchical_split_or_none", lambda: None)
+    monkeypatch.setattr(kimi_moe, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setattr(kimi_moe.envs, "TPU_K3_SP_PREFILL", False)
+    monkeypatch.setattr(kimi_moe.envs, "MOE_REQUANTIZE_BLOCK_SIZE", None)
+    monkeypatch.setattr(latent_moe, "GateLinear", FakeStub)
+    monkeypatch.setattr(kimi_moe, "KimiMLP", FakeStub)
+    monkeypatch.setattr(latent_moe, "RMSNorm", FakeStub)
+    monkeypatch.setattr(latent_moe, "FusedMoEFactory", lambda **kw: FakeMoERunner(**kw))
+
+    cfg = KimiLinearConfig(
+        hidden_size=16,
+        num_experts=8,
+        num_experts_per_token=2,
+        num_shared_experts=1,
+        moe_intermediate_size=256,
+        routed_expert_hidden_size=256,
+        hidden_act="situ",
+        activation_situ_beta=4.0,
+        activation_situ_linear_beta=25.0,
+    )
+    layer = kimi_moe.KimiMoE(cfg, quant_config=None, prefix="moe")
+    assert layer._resolve_ep_overlap_layout() is latent_proj_tp
+    assert layer._uses_ep_overlap is latent_proj_tp
+
+
+def test_finalize_model_weights_runs_kimi_moe_ep_overlap_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vLLM's finalize_model_weights invokes KimiMoE.process_weights_after_loading
+    once (children first) before KimiLinearForCausalLM.process_weights_after_loading."""
+    torch.manual_seed(13)
+    moe_layer = _ep_overlap_lifecycle_layer(
+        monkeypatch,
+        tp_rank=0,
+        tp_size=2,
+        full_w_down=torch.randn(16, 8, dtype=torch.bfloat16),
+        full_w_up=torch.randn(8, 16, dtype=torch.bfloat16),
+        full_w_sgu=torch.randn(24, 16, dtype=torch.bfloat16),
+        full_w_sdown=torch.randn(12, 16, dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr(kimi_moe, "ep_device_ids", lambda: None)
+    monkeypatch.setattr(
+        kimi_moe, "build_kimi_moe_ep_overlap_op", lambda _m, _c: (lambda *a: a[0])
+    )
+    call_count = 0
+    orig_hook = moe_layer.process_weights_after_loading
+
+    def counting_hook() -> None:
+        nonlocal call_count
+        call_count += 1
+        orig_hook()
+
+    monkeypatch.setattr(moe_layer, "process_weights_after_loading", counting_hook)
+
+    model = KimiLinearForCausalLM.__new__(KimiLinearForCausalLM)
+    nn.Module.__init__(model)
+    model.moe = moe_layer
+
+    finalize_model_weights(model)
+
+    assert call_count == 1
+    assert moe_layer._ep_overlap_op is not None
+    assert moe_layer.routed_expert_down_proj.weight.numel() == 0

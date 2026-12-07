@@ -645,7 +645,7 @@ def test_preselected_routes_keep_padding_and_skip_router(monkeypatch):
         w13_weight_scale=None,
         w2_weight_scale=None,
         _experts_start=28,
-        moe_config=SimpleNamespace(experts_per_token=2),
+        moe_config=SimpleNamespace(experts_per_token=2, is_sequence_parallel=False),
     )
     x = torch.ones(4, 128, dtype=torch.bfloat16)
     ids = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]])
@@ -657,8 +657,9 @@ def test_preselected_routes_keep_padding_and_skip_router(monkeypatch):
         lambda *args, **kwargs: (calls.append("router") or (weights, ids)),
     )
 
-    def mask(ids, weights, is_local_tensor):
+    def mask(ids, weights, is_local_tensor, is_sequence_parallel=False):
         assert not is_local_tensor
+        assert not is_sequence_parallel
         weights = weights.clone()
         weights[-1] = 0
         return ids, weights
@@ -868,9 +869,11 @@ def test_mxfp4_spec_decode_plumbs_fused_verify_max_tokens_on_v6e(
     moe_config.experts_per_token = 2
     moe_config.intermediate_size_per_partition = 512
     moe_config.intermediate_size_per_partition_unpadded = 512
+    moe_config.is_sequence_parallel = False
 
     method = VllmCompressedTensorsW4ANMxfp4MoEMethod(moe_config)
     layer = FakeRoutedExperts(experts_per_token=2)
+    layer.moe_config.is_sequence_parallel = False
     layer.activation = "silu"
     layer._expert_routing_tables = lambda: (None, None)
     method.create_weights(

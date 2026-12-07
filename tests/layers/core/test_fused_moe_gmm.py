@@ -1739,6 +1739,24 @@ def test_moe_gmm_dispatches_planar_t_and_rejects_biases(monkeypatch):
             rhs_quant_dtype=None,
         )
 
+    with pytest.raises(NotImplementedError, match="return_rows"):
+        fused_moe_gmm.moe_gmm_rows(
+            x,
+            w13_pt,
+            w13_sc,
+            None,
+            w2_pt,
+            w2_sc,
+            None,
+            group_sizes,
+            argsort_revert_indices,
+            valid_mask_flat,
+            activation="silu",
+            num_tokens=num_tokens,
+            topk=topk,
+            rhs_quant_dtype=None,
+        )
+
 
 def test_fused_moe_func_dispatches_fused_decode_and_verify_trays(monkeypatch):
     from vllm_torchtpu.kernels.megablox.gmm_v6e_planar_t_b11 import (
@@ -1814,3 +1832,27 @@ def test_fused_moe_func_dispatches_fused_decode_and_verify_trays(monkeypatch):
         rtol=0,
         atol=2e-2 * scale,
     )
+
+    # `return_rows=True` must bypass fused decode and fail closed in `moe_gmm_rows`.
+    with pytest.raises(NotImplementedError, match="return_rows"):
+        fused_moe_func.__wrapped__(
+            hs_8,
+            w13_pt,
+            w2_pt,
+            w13_sc,
+            w2_sc,
+            None,
+            None,
+            tw_8,
+            ti_8,
+            jnp.int32(0),
+            topk=2,
+            activation="silu",
+            use_ep=False,
+            use_sparse_core=False,
+            onehot_moe_permute_threshold=0,
+            rhs_quant_dtype=None,
+            skip_padded_tokens=True,
+            return_rows=True,
+            fused_decode_max_tokens=FUSED_DECODE_MOE_MAX_TOKENS,
+        )
