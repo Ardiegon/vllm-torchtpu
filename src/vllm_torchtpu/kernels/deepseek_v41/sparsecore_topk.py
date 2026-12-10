@@ -1712,6 +1712,69 @@ def sc_write_cand_and_topk(
     num_subcores = _get_sc_subcores()
     num_waves = _cdiv(b, num_subcores)
     padded_b = num_waves * num_subcores
+
+    # When the fused kernel's per-subcore tile buffers exceed SC_TILE_WORDS
+    # (e.g. TPU v6e 256 KiB SPMEM at n >= 262K where n_blk >= 32K), decompose
+    # into partitioned block top-cb + candidate gather token top-k so each
+    # kernel fits comfortably inside SC_TILE_WORDS.
+    fused_words = (
+        n_blk + cb + 2 * cand_len + NUM_BUCKETS + k + padded_b + 8 * LANES
+    )
+    if fused_words + 2048 >= SC_TILE_WORDS:
+        w_bkv = num_blk_sub_bkv * 128
+        blk_rl = jnp.right_shift(row_lengths.astype(jnp.int32) + 7, 3)
+        blk_rl_aligned = jnp.minimum(
+            ((blk_rl + w_bkv - 1) // w_bkv) * w_bkv, n_blk
+        )
+        # Keep b_eff >= 4 so _pick_partition caps p <= 8 (Stage 2 2*p*cb fits).
+        if b < 4:
+            pad_rows = 4 - b
+            blk_in = jnp.pad(
+                blk_scores,
+                ((0, pad_rows), (0, 0)),
+                constant_values=BITS_NEG_INF,
+            )
+            blk_rl_in = jnp.pad(blk_rl_aligned, (0, pad_rows))
+            col = sparsecore_topk(
+                blk_in,
+                cb,
+                row_lengths=blk_rl_in,
+                scheduling_group_id=scheduling_group_id,
+            )[:b]
+        else:
+            col = sparsecore_topk(
+                blk_scores,
+                cb,
+                row_lengths=blk_rl_aligned,
+                scheduling_group_id=scheduling_group_id,
+            )
+        bkv_base = jnp.bitwise_and(col, jnp.int32(~(w_bkv - 1)))
+        sub_idx = jnp.right_shift(
+            jnp.bitwise_and(col, jnp.int32(w_bkv - 1)), jnp.int32(7)
+        )
+        b_lane = jnp.bitwise_and(
+            jnp.right_shift(col, jnp.int32(3)), jnp.int32(15)
+        )
+        s_idx = jnp.bitwise_and(col, jnp.int32(7))
+        blk_id = jnp.bitwise_or(
+            bkv_base,
+            jnp.bitwise_or(
+                jnp.left_shift(
+                    s_idx * jnp.int32(num_blk_sub_bkv) + sub_idx, jnp.int32(4)
+                ),
+                b_lane,
+            ),
+        )
+        cands = jnp.where(col >= 0, blk_id, jnp.int32(-1))
+        topk = sc_cand_gather_topk(
+            scores,
+            cands,
+            row_lengths,
+            k=k,
+            scheduling_group_id=scheduling_group_id,
+        )
+        return topk, cands
+
     rl_pad = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b + LANES))
 
     topk_flat, cands_flat = _run_sc_kernel(
@@ -1732,14 +1795,14 @@ def sc_write_cand_and_topk(
         (
             pltpu.VMEM((n_blk,), jnp.int32),
             pltpu.VMEM((cb + LANES,), jnp.int32),
-            pltpu.VMEM((cb + LANES,), jnp.int32),
+            pltpu.VMEM((LANES,), jnp.int32),
             pltpu.VMEM((cand_len,), jnp.int32),
+            pltpu.VMEM((LANES,), jnp.int32),
             pltpu.VMEM((cand_len,), jnp.int32),
-            pltpu.VMEM((cand_len,), jnp.int32),
-            pltpu.VMEM((cand_len,), jnp.int32),
+            pltpu.VMEM((LANES,), jnp.int32),
             pltpu.VMEM((NUM_BUCKETS + LANES,), jnp.int32),
             pltpu.VMEM((k + LANES,), jnp.int32),
-            pltpu.VMEM((k + LANES,), jnp.int32),
+            pltpu.VMEM((LANES,), jnp.int32),
             pltpu.VMEM((padded_b + LANES,), jnp.int32),
             pltpu.SemaphoreType.DMA((6,)),
         ),

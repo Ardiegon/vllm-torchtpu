@@ -5260,6 +5260,7 @@ class TPUModelRunner(GPUModelRunner):
                         and not scheduler_output.has_structured_output_requests
                         and spec_decode_metadata is not None
                         and not self.rejection_sampler.synthetic_mode
+                        and not getattr(self.drafter, "probabilistic", False)
                     )
                     if can_tp_local_random_spec:
                         padded_r = spec_decode_metadata.draft_lengths.shape[0]
@@ -6079,7 +6080,21 @@ class TPUModelRunner(GPUModelRunner):
             do_sampling=True,
             topk_candidates=topk_candidates,
             apply_topk_topp=self._sampler_applies_topk_topp(),
+            draft_probs=self._gather_spec_draft_probs(md, cur_start_idx, cur_end_idx),
         )
+
+    def _gather_spec_draft_probs(
+        self, md: SpecDecodeMetadata, cur_start_idx: int, cur_end_idx: int
+    ) -> torch.Tensor | None:
+        """The distribution each of this chunk's draft tokens was sampled
+        from, `[padded_logits_length, vocab]`, when the drafter sampled
+        probabilistically (DSparkProposer.gather_draft_probs); None for
+        greedy drafting, which the sampler verifies as one-hot."""
+        gather = getattr(self.drafter, "gather_draft_probs", None)
+        if gather is None:
+            return None
+        req_ids = self.input_batch.req_ids[cur_start_idx:cur_end_idx]
+        return gather(req_ids, md.draft_lengths_cpu, md.segment_ids.shape[0])
 
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
@@ -7777,6 +7792,19 @@ class TPUModelRunner(GPUModelRunner):
                         dummy_hidden, spec_indices
                     )
                     synchronize_tensors(out_spec_arg)
+                if has_tp_local and getattr(self.drafter, "probabilistic", False):
+                    # Probabilistic drafting skips can_tp_local_random_spec and
+                    # gathers full-vocab verify logits via compute_selected_logits.
+                    for spec_len in self.num_tokens_paddings:
+                        if spec_len > min(num_tokens, max_spec_logits_len):
+                            break
+                        spec_indices = torch.zeros(
+                            spec_len, dtype=torch.int32, device=self.device
+                        )
+                        out_spec_logits = self.compute_selected_logits(
+                            dummy_hidden, spec_indices
+                        )
+                        synchronize_tensors(out_spec_logits)
 
     @torch.no_grad()
     def _precompile_compute_logits_from_hidden_states(self) -> None:
@@ -8216,6 +8244,77 @@ class TPUModelRunner(GPUModelRunner):
                             warm_accept_u,
                         )
                         synchronize_tensors(out_1d)
+                    elif getattr(self.drafter, "probabilistic", False):
+                        out_fused = self.compute_and_verify_spec_greedy(
+                            dummy_logits,
+                            target_logits_indices,
+                            bonus_logits_indices,
+                            target_logits_indices,
+                            draft_token_ids,
+                            draft_lengths,
+                            k,
+                        )
+                        synchronize_tensors(out_fused)
+                        # Probabilistic drafting bypasses can_tp_local_random_spec
+                        # and verifies full-vocab logits in rejection_sampler with
+                        # draft_probs (or None on a step with no prior q).
+                        dummy_vocab_logits = self._dummy_logits(num_tokens)
+                        _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
+                            dummy_vocab_logits,
+                            bonus_logits_indices,
+                            target_logits_indices,
+                        )
+                        bonus_token_ids_prob = torch.zeros(
+                            num_reqs, dtype=torch.int64, device=self.device
+                        )
+                        warm_temps = torch.zeros(
+                            (num_tokens, 1),
+                            dtype=self._hidden_states_dtype,
+                        ).to(self.device)
+                        warm_top_k = torch.zeros(
+                            (num_tokens, 1), dtype=torch.int32
+                        ).to(self.device)
+                        warm_top_p = torch.ones(
+                            (num_tokens, 1), dtype=torch.float32
+                        ).to(self.device)
+                        warm_recover_u = torch.zeros(
+                            (num_tokens, self.vocab_size),
+                            dtype=torch.float32,
+                        ).to(self.device)
+                        warm_draft_probs = torch.zeros(
+                            (num_tokens, self.vocab_size),
+                            dtype=torch.float32,
+                        ).to(self.device)
+                        for (
+                            topk_candidates,
+                            apply_topk_topp,
+                        ) in random_sampler_variants(self._topk_candidate_blocks()):
+                            for dp_arg in (None, warm_draft_probs):
+                                out = self.rejection_sampler(
+                                    draft_token_ids=draft_token_ids,
+                                    num_draft_tokens=draft_lengths,
+                                    target_logits=target_logits_ng,
+                                    bonus_token_ids=bonus_token_ids_prob,
+                                    segment_ids=segment_ids,
+                                    group_indices=group_indices,
+                                    max_draft_tokens=k,
+                                    temperatures=warm_temps,
+                                    top_k=warm_top_k,
+                                    top_p=warm_top_p,
+                                    accept_u=warm_accept_u,
+                                    recover_u=warm_recover_u,
+                                    do_sampling=True,
+                                    topk_candidates=topk_candidates,
+                                    apply_topk_topp=apply_topk_topp,
+                                    draft_probs=dp_arg,
+                                )
+                                synchronize_tensors(out)
+                        del (
+                            dummy_vocab_logits,
+                            target_logits_ng,
+                            warm_recover_u,
+                            warm_draft_probs,
+                        )
                     else:
                         out_fused = self.compute_and_verify_spec_greedy(
                             dummy_logits,
@@ -8315,6 +8414,32 @@ class TPUModelRunner(GPUModelRunner):
                         apply_topk_topp=apply_topk_topp,
                     )
                     synchronize_tensors(out)
+                if getattr(self.drafter, "probabilistic", False):
+                    warm_draft_probs = torch.zeros(
+                        (num_tokens, self.vocab_size), dtype=torch.float32
+                    ).to(self.device)
+                    for topk_candidates, apply_topk_topp in random_sampler_variants(
+                        self._topk_candidate_blocks()
+                    ):
+                        out = self.rejection_sampler(
+                            draft_token_ids=draft_token_ids,
+                            num_draft_tokens=draft_lengths,
+                            target_logits=target_logits_ng,
+                            bonus_token_ids=bonus_token_ids,
+                            segment_ids=segment_ids,
+                            group_indices=group_indices,
+                            max_draft_tokens=k,
+                            temperatures=warm_temps,
+                            top_k=warm_top_k,
+                            top_p=warm_top_p,
+                            accept_u=warm_accept_u,
+                            recover_u=warm_recover_u,
+                            do_sampling=True,
+                            topk_candidates=topk_candidates,
+                            apply_topk_topp=apply_topk_topp,
+                            draft_probs=warm_draft_probs,
+                        )
+                        synchronize_tensors(out)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,

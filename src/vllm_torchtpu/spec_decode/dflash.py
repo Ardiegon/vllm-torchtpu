@@ -662,15 +662,23 @@ class DFlashProposer:
                             ((blk_ids - 1) % (num_pages - 1)) + 1,
                             0,
                         )
-                    sw_cache.index_fill_(0, blk_ids, 0)
+                    # Build a 1-D page mask instead of calling sw_cache.index_fill_(0, blk_ids, 0)
+                    # directly: XLA scatter lowering materializes [blk_ids.numel(), *sw_cache.shape[1:]]
+                    # (16.00 GiB at 131K / 64.00 GiB at 524K), overflowing v6e 31.24 GiB HBM.
+                    keep_pages = torch.ones(
+                        (num_pages,), dtype=torch.int32, device=sw_cache.device
+                    )
+                    keep_pages.index_fill_(0, blk_ids, 0)
+                    view_shape = (num_pages,) + (1,) * (sw_cache.ndim - 1)
+                    sw_cache.masked_fill_(keep_pages.eq(0).view(view_shape), 0)
             qsl = getattr(chunk, "query_start_loc_np", None)
             if (
                 qsl is not None
                 and len(qsl) > chunk.num_reqs
                 and int(qsl[chunk.num_reqs]) > chunk.num_reqs
             ):
-                keep_mask = torch.zeros(
-                    (num_tokens, 1), dtype=aux_hidden.dtype, device=aux_hidden.device
+                keep_mask_cpu = torch.zeros(
+                    (num_tokens, 1), dtype=aux_hidden.dtype
                 )
                 last_idx = [
                     int(qsl[i + 1]) - 1
@@ -679,10 +687,8 @@ class DFlashProposer:
                     and int(qsl[i + 1]) - 1 < num_tokens
                 ]
                 if last_idx:
-                    idx_t = torch.tensor(
-                        last_idx, dtype=torch.int64, device=aux_hidden.device
-                    )
-                    keep_mask.index_fill_(0, idx_t, 1.0)
+                    keep_mask_cpu[last_idx] = 1.0
+                keep_mask = keep_mask_cpu.to(aux_hidden.device)
                 if isinstance(target_hidden, (list, tuple)):
                     target_hidden = type(target_hidden)(
                         h * keep_mask for h in target_hidden
@@ -778,6 +784,7 @@ class DFlashProposer:
         if (
             len(chunks) == 1
             and not self._dp_lockstep_sharded()
+            and not getattr(self, "probabilistic", False)
             and next_tokens_per_chunk
             and next_tokens_per_chunk[0] is not None
         ):
@@ -796,7 +803,11 @@ class DFlashProposer:
                 next_tokens_per_chunk[i] if next_tokens_per_chunk else None
             )
             chunk_seed = device_seed[i] if device_seed is not None else None
-            if next_tokens_device is not None and not self._dp_lockstep_sharded():
+            if (
+                next_tokens_device is not None
+                and not self._dp_lockstep_sharded()
+                and not getattr(self, "probabilistic", False)
+            ):
                 # Device-side input prep fused with the draft forward/sample
                 # when the target chunk's draft block tables can be reused.
                 padded_len = self._get_padded_len(chunk.num_reqs * block_size)
@@ -817,6 +828,9 @@ class DFlashProposer:
             # The padding mask still describes the target's last chunk; a
             # MoE draft layer would skip real draft rows past its valid count.
             token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
+            # Sampling inputs are built and materialized here, outside the
+            # forward context, like the token inputs above (see the hook).
+            self._prepare_draft_sampling(chunk, input_ids, block_size)
 
             with (
                 # Precomputed so set_forward_context does not run its
@@ -832,9 +846,11 @@ class DFlashProposer:
                     mesh=self.runner.mesh, vllm_config=self.vllm_config
                 ),
             ):
-                draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
+                draft_tokens_chunk, draft_aux = self._run_draft_forward(
+                    input_ids, positions, block_size, chunk
                 )
+            # Outside the forward context: a subclass may finish sampling here.
+            draft_tokens_chunk = self._finish_draft_forward(draft_tokens_chunk, chunk)
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
             self._observe_draft_aux(draft_aux, i, chunk)
@@ -1125,7 +1141,7 @@ class DFlashProposer:
         """Warm the single-graph fused step (context KV store + device prep +
         draft forward/sample) `propose` runs on single-chunk steady-state
         steps. Rank-local only: under EP-DP lockstep propose never takes it."""
-        if self._dp_lockstep_sharded():
+        if self._dp_lockstep_sharded() or getattr(self, "probabilistic", False):
             return
         self._dummy_draft_forward(
             num_tokens=num_tokens, use_max_model_len=True, sync=True, fused=True
@@ -1185,7 +1201,10 @@ class DFlashProposer:
         # Every row of a dummy draft forward is padding, as in the runner's
         # warmup steps.
         token_padding.mark_padding(0, num_tokens)
+        if not fused:
+            self._prepare_draft_sampling(None, input_ids, block_size, warmup=sync)
 
+        draft_tokens_chunk: torch.Tensor | None = None
         with (
             # Same contract as propose(): precomputed DP metadata, no
             # hidden per-forward cross-DP all_reduce.
@@ -1200,52 +1219,59 @@ class DFlashProposer:
             ),
         ):
             if not fused:
-                draft_tokens_chunk, _ = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
+                draft_tokens_chunk, _ = self._run_draft_forward(
+                    input_ids, positions, block_size, None, warmup=sync
                 )
-                synchronize_tensors(draft_tokens_chunk, wait=sync)
+            else:
+                from vllm_torchtpu.runner.tpu_runner import (
+                    _get_padded_num_reqs_with_upper_limit,
+                )
+
+                # The runner hands propose() `[rows, 1 + K]` next tokens at the
+                # sampler's padded request rows.
+                r_pad = _get_padded_num_reqs_with_upper_limit(
+                    actual_num_reqs, runner.max_num_reqs
+                )
+                dummy_hidden, dummy_ctx_md = self._dummy_kv_update_inputs(
+                    num_tokens=num_tokens,
+                    num_reqs=runner.num_reqs_max_model_len,
+                    num_blocks=self._draft_kv_num_blocks(use_max_model_len=True),
+                )
+                dummy_next_tokens = torch.full(
+                    (r_pad, self.speculative_config.num_speculative_tokens + 1),
+                    INVALID_TOKEN_ID,
+                    dtype=torch.int32,
+                    device=runner.device,
+                )
+                dummy_draft_lengths = self._zero_draft_lengths(actual_num_reqs)
+                dummy_nr_t = self._num_reqs_tensor_cache.get(1)
+                if dummy_nr_t is None:
+                    dummy_nr_t = torch.tensor(
+                        1, dtype=torch.int32, device=runner.device
+                    )
+                    self._num_reqs_tensor_cache[1] = dummy_nr_t
+                assert self.draft_model is not None
+                full_chunk, _ = self._dflash_full_precompute_prep_forward_and_sample(
+                    dummy_hidden,
+                    cast(torch.Tensor, dummy_ctx_md.input_positions),
+                    tuple([dummy_ctx_md] * len(self.draft_model.model.layers)),
+                    dummy_next_tokens,
+                    dummy_draft_lengths,
+                    self._get_seq_lens_buf(actual_num_reqs),
+                    dummy_nr_t,
+                    block_size,
+                    num_tokens,
+                    self.mask_token_id,
+                    INVALID_TOKEN_ID,
+                )
+                synchronize_tensors(full_chunk, wait=sync)
                 return
 
-            from vllm_torchtpu.runner.tpu_runner import (
-                _get_padded_num_reqs_with_upper_limit,
-            )
-
-            # The runner hands propose() `[rows, 1 + K]` next tokens at the
-            # sampler's padded request rows.
-            r_pad = _get_padded_num_reqs_with_upper_limit(
-                actual_num_reqs, runner.max_num_reqs
-            )
-            dummy_hidden, dummy_ctx_md = self._dummy_kv_update_inputs(
-                num_tokens=num_tokens,
-                num_reqs=runner.num_reqs_max_model_len,
-                num_blocks=self._draft_kv_num_blocks(use_max_model_len=True),
-            )
-            dummy_next_tokens = torch.full(
-                (r_pad, self.speculative_config.num_speculative_tokens + 1),
-                INVALID_TOKEN_ID,
-                dtype=torch.int32,
-                device=runner.device,
-            )
-            dummy_draft_lengths = self._zero_draft_lengths(actual_num_reqs)
-            dummy_nr_t = self._num_reqs_tensor_cache.get(1)
-            if dummy_nr_t is None:
-                dummy_nr_t = torch.tensor(1, dtype=torch.int32, device=runner.device)
-                self._num_reqs_tensor_cache[1] = dummy_nr_t
-            assert self.draft_model is not None
-            full_chunk, _ = self._dflash_full_precompute_prep_forward_and_sample(
-                dummy_hidden,
-                cast(torch.Tensor, dummy_ctx_md.input_positions),
-                tuple([dummy_ctx_md] * len(self.draft_model.model.layers)),
-                dummy_next_tokens,
-                dummy_draft_lengths,
-                self._get_seq_lens_buf(actual_num_reqs),
-                dummy_nr_t,
-                block_size,
-                num_tokens,
-                self.mask_token_id,
-                INVALID_TOKEN_ID,
-            )
-            synchronize_tensors(full_chunk, wait=sync)
+        assert draft_tokens_chunk is not None
+        draft_tokens_chunk = self._finish_draft_forward(
+            draft_tokens_chunk, None, warmup=sync
+        )
+        synchronize_tensors(draft_tokens_chunk, wait=sync)
 
     def _get_static_prep_bufs(
         self,
@@ -1478,6 +1504,41 @@ class DFlashProposer:
         return self._run_context_kv_precompute_in_graph(
             hidden_states, positions, draft_md_tuple
         )
+
+    def _prepare_draft_sampling(
+        self,
+        chunk: DraftChunkInputs | None,
+        input_ids: torch.Tensor,
+        block_size: int,
+        warmup: bool = False,
+    ) -> None:
+        """Hook before the forward context: build a subclass's sampling
+        inputs. Materialize them here; inside the DP forward context they
+        hang the busy rank under EP-DP lockstep."""
+        return None
+
+    def _finish_draft_forward(
+        self,
+        draft_tokens_chunk: torch.Tensor,
+        chunk: DraftChunkInputs | None,
+        warmup: bool = False,
+    ) -> torch.Tensor:
+        """Hook after the forward context; returns the `[rows, K]` draft
+        tokens. A subclass that samples in a separate program does so here."""
+        return draft_tokens_chunk
+
+    def _run_draft_forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        chunk: DraftChunkInputs | None,
+        warmup: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draft forward + sampling; returns `(draft_tokens_chunk, draft_aux)`.
+        `chunk` is None for a padding forward, where `warmup` marks the
+        precompile pass."""
+        return self._dflash_forward_and_sample(input_ids, positions, block_size)
 
     def _dflash_forward_and_sample_body(
         self,
