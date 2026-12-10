@@ -219,10 +219,18 @@ COPY vllm /workspace/vllm-torchtpu/vllm
 # install first drops a vllm-rs from the base stage and its link in the
 # installed vllm package: the binary matches the pinned vLLM, not this tree,
 # and the link would keep the old package directory from being removed.
+# Fall back to VLLM_VERSION_OVERRIDE if host git used a newer ref format (e.g.
+# reftable) that the container's git cannot read for setuptools-scm.
 RUN --mount=type=cache,target=/root/.cache/uv \
     if [ -n "$VLLM_SOURCE" ]; then \
       pkg="$(python -c 'import importlib.util, os; print(os.path.dirname(importlib.util.find_spec("vllm").origin))')" && \
       rm -f /usr/local/bin/vllm-rs "$pkg/vllm-rs" && \
+      if ! git -C /workspace/vllm-torchtpu/vllm describe --tags >/dev/null 2>&1; then \
+        case "${VLLM_COMMIT_HASH#v}" in \
+          [0-9]*.*) export VLLM_VERSION_OVERRIDE="${VLLM_COMMIT_HASH#v}" ;; \
+          *) export VLLM_VERSION_OVERRIDE="0.0.0" ;; \
+        esac; \
+      fi && \
       uv pip install --system --no-deps \
         -e /workspace/vllm-torchtpu/vllm ; \
     else \
